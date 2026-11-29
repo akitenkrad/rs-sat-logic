@@ -1,61 +1,115 @@
 //! SAT solvers built step by step through the series.
 //!
+//! | module | episode | what it adds |
+//! | --- | --- | --- |
+//! | [`dpll`] | 6 | DPLL: unit propagation by scanning every clause, chronological backtracking |
+//! | [`dpll2wl`] | 7 | the same search with two watched literals |
+//! | [`cdcl_basic`] | 8 | 1UIP clause learning and non-chronological backjumping |
+//! | [`cdcl`] | 8–10 | VSIDS, phase saving, Luby restarts, LBD deletion, minimisation |
+//!
+//! [`drat`] writes DRAT proofs (text or binary) for the CDCL solvers.
+//!
 //! CONTRACT (used by other crates; keep this signature):
-//! `solve(&Cnf) -> Option<Vec<bool>>` returns a model (`model[v]` is DIMACS
-//! variable `v + 1`) or `None` for UNSAT. It must always use the strongest
-//! solver available. The body below is a provisional naive DPLL.
+//! [`solve`]`(&Cnf) -> Option<Vec<bool>>` returns a model (`model[v]` is
+//! DIMACS variable `v + 1`) or `None` for UNSAT, using the strongest solver
+//! ([`cdcl`] with default options).
 
+pub mod cdcl;
+pub mod cdcl_basic;
+pub mod dpll;
+pub mod dpll2wl;
+pub mod drat;
+mod lit;
+#[cfg(test)]
+mod tests;
+
+pub use drat::Drat;
 use sat_core::Cnf;
 
-pub fn solve(cnf: &Cnf) -> Option<Vec<bool>> {
-    let mut assign = vec![0i8; cnf.num_vars];
-    if dpll(cnf, &mut assign) {
-        Some(assign.iter().map(|&a| a > 0).collect())
-    } else {
-        None
+/// Search counters shared by all solvers (a solver leaves unused ones at 0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Branching decisions.
+    pub decisions: u64,
+    /// Literals assigned by unit propagation.
+    pub propagations: u64,
+    /// Conflicts (falsified clauses) met during search.
+    pub conflicts: u64,
+    /// Restarts (CDCL only).
+    pub restarts: u64,
+    /// Learnt clauses, including learnt units (CDCL only).
+    pub learnt: u64,
+    /// Learnt clauses deleted (CDCL with deletion only).
+    pub deleted: u64,
+}
+
+impl Stats {
+    /// The non-zero counters as `(name, value)` pairs, for [`sat_core::report`].
+    pub fn named(&self) -> Vec<(&'static str, u64)> {
+        [
+            ("conflicts", self.conflicts),
+            ("decisions", self.decisions),
+            ("propagations", self.propagations),
+            ("restarts", self.restarts),
+            ("learnt", self.learnt),
+            ("deleted", self.deleted),
+        ]
+        .into_iter()
+        .filter(|&(_, v)| v > 0)
+        .collect()
     }
 }
 
-fn dpll(cnf: &Cnf, assign: &mut Vec<i8>) -> bool {
-    let saved = assign.clone();
-    loop {
-        let mut unit = None;
-        for c in &cnf.clauses {
-            let (mut sat, mut free, mut last) = (false, 0, 0);
-            for &l in c {
-                let a = assign[l.unsigned_abs() as usize - 1];
-                if a == 0 {
-                    free += 1;
-                    last = l;
-                } else if (a > 0) == (l > 0) {
-                    sat = true;
-                    break;
-                }
-            }
-            if sat {
-                continue;
-            }
-            if free == 0 {
-                *assign = saved;
-                return false;
-            }
-            if free == 1 {
-                unit = Some(last);
-                break;
-            }
-        }
-        match unit {
-            Some(l) => assign[l.unsigned_abs() as usize - 1] = if l > 0 { 1 } else { -1 },
-            None => break,
+/// Stopping rules for the DPLL solvers, which can run for hours.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Limits {
+    /// Give up after this many decisions.
+    pub max_decisions: u64,
+    /// Give up after this many seconds (checked every 4096 decisions).
+    pub max_seconds: f64,
+    /// Print a progress line to stderr at most every 10 seconds.
+    pub progress: bool,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            max_decisions: u64::MAX,
+            max_seconds: f64::INFINITY,
+            progress: false,
         }
     }
-    let Some(v) = assign.iter().position(|&a| a == 0) else { return true };
-    for val in [-1, 1] {
-        assign[v] = val;
-        if dpll(cnf, assign) {
-            return true;
+}
+
+/// The answer of a solver that may give up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// A model: `model[v]` is DIMACS variable `v + 1`.
+    Sat(Vec<bool>),
+    Unsat,
+    /// A limit was reached first.
+    Unknown,
+}
+
+impl Outcome {
+    /// The model, if satisfiable.
+    pub fn model(&self) -> Option<&[bool]> {
+        match self {
+            Outcome::Sat(m) => Some(m),
+            _ => None,
         }
     }
-    *assign = saved;
-    false
+}
+
+/// Fraction of a DPLL search tree already refuted: a flipped decision at
+/// depth `d` means the first branch below it (`2^-(d+1)` of the tree) has been
+/// fully explored. `flipped[d]` tells whether the decision at depth `d` is
+/// already on its second branch.
+pub fn explored_fraction(flipped: impl Iterator<Item = bool>) -> f64 {
+    flipped.enumerate().filter(|&(_, f)| f).map(|(d, _)| 0.5f64.powi(d as i32 + 1)).sum()
+}
+
+/// Solve with the strongest solver: CDCL with default options.
+pub fn solve(cnf: &Cnf) -> Option<Vec<bool>> {
+    cdcl::solve(cnf, &cdcl::Options::default(), None).0
 }
