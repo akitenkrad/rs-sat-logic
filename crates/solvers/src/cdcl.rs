@@ -6,10 +6,11 @@
 //! learning, backjumping). Each technique can be switched off in [`Options`]
 //! to measure its effect.
 
-use crate::Stats;
 use crate::drat::Drat;
 use crate::lit::{Lit, from_dimacs, val};
+use crate::{Limits, Outcome, Stats};
 use sat_core::Cnf;
+use std::time::Instant;
 
 /// Which techniques to use. The default turns everything on, with a Luby
 /// unit of 100 conflicts and deterministic (all-zero) initial activities.
@@ -48,22 +49,34 @@ impl Default for Options {
 
 /// Solve `cnf`, writing a DRAT proof to `proof` if given.
 /// Returns a model (`model[v]` is DIMACS variable `v + 1`) or `None` for UNSAT.
-pub fn solve(cnf: &Cnf, opts: &Options, mut proof: Option<&mut Drat>) -> (Option<Vec<bool>>, Stats) {
+pub fn solve(cnf: &Cnf, opts: &Options, proof: Option<&mut Drat>) -> (Option<Vec<bool>>, Stats) {
+    let (outcome, stats) = solve_limited(cnf, opts, proof, &Limits::default());
+    (outcome.expect_decided(), stats)
+}
+
+/// Like [`solve`], but gives up ([`Outcome::Unknown`]) when a conflict or
+/// time limit of `limits` is reached. Within the limits the search is
+/// identical to [`solve`].
+pub fn solve_limited(cnf: &Cnf, opts: &Options, mut proof: Option<&mut Drat>, limits: &Limits) -> (Outcome, Stats) {
     let mut s = Solver::new(cnf.num_vars, *opts);
     let mut ok = true;
     for c in &cnf.clauses {
         ok &= s.add_clause(c.iter().map(|&l| from_dimacs(l)).collect());
     }
-    let sat = if ok {
-        s.search(&mut proof)
+    let result = if ok {
+        s.search(&mut proof, limits)
     } else {
         if let Some(p) = proof {
             p.add(&[]); // the empty clause: the input itself is contradictory
         }
-        false
+        Some(false)
     };
-    let model = sat.then(|| s.value.iter().map(|&v| v == 1).collect());
-    (model, s.stats)
+    let outcome = match result {
+        Some(true) => Outcome::Sat(s.value.iter().map(|&v| v == 1).collect()),
+        Some(false) => Outcome::Unsat,
+        None => Outcome::Unknown,
+    };
+    (outcome, s.stats)
 }
 
 // ---------------------------------------------------------------- VSIDS heap
@@ -332,6 +345,7 @@ impl Solver {
             let mut conflict = None;
             while i < ws.len() {
                 let ci = ws[i];
+                self.stats.watch_visits += 1;
                 let c = &mut self.clauses[ci];
                 if c.deleted {
                     ws.swap_remove(i); // drop watches of deleted clauses lazily
@@ -509,7 +523,9 @@ impl Solver {
         Some(2 * v + phase)
     }
 
-    fn search(&mut self, proof: &mut Option<&mut Drat>) -> bool {
+    /// `Some(sat)` when decided, `None` when a limit is reached.
+    fn search(&mut self, proof: &mut Option<&mut Drat>, limits: &Limits) -> Option<bool> {
+        let start = Instant::now();
         let mut next_reduce = 2000;
         let mut reduce_inc = 300;
         let mut restart_limit = self.opt.luby_unit * luby(0);
@@ -522,7 +538,10 @@ impl Solver {
                     if let Some(p) = proof.as_deref_mut() {
                         p.add(&[]); // the empty clause
                     }
-                    return false;
+                    return Some(false);
+                }
+                if limits.conflicts_exhausted(self.stats.conflicts, &start) {
+                    return None;
                 }
                 let (learnt, bt) = self.analyze(confl);
                 let lbd = self.lbd(&learnt);
@@ -552,7 +571,7 @@ impl Solver {
                     reduce_inc += 300;
                     self.reduce_db(proof);
                 }
-                let Some(l) = self.pick_branch() else { return true };
+                let Some(l) = self.pick_branch() else { return Some(true) };
                 self.stats.decisions += 1;
                 self.trail_lim.push(self.trail.len());
                 self.assign(l, None);

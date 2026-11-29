@@ -19,6 +19,7 @@ pub mod cdcl_basic;
 pub mod dpll;
 pub mod dpll2wl;
 pub mod drat;
+pub mod instances;
 mod lit;
 #[cfg(test)]
 mod tests;
@@ -41,6 +42,9 @@ pub struct Stats {
     pub learnt: u64,
     /// Learnt clauses deleted (CDCL with deletion only).
     pub deleted: u64,
+    /// Watch-list entries examined by unit propagation (watched-literal
+    /// solvers only): the main cost of propagation.
+    pub watch_visits: u64,
 }
 
 impl Stats {
@@ -53,6 +57,7 @@ impl Stats {
             ("restarts", self.restarts),
             ("learnt", self.learnt),
             ("deleted", self.deleted),
+            ("watch visits", self.watch_visits),
         ]
         .into_iter()
         .filter(|&(_, v)| v > 0)
@@ -60,12 +65,15 @@ impl Stats {
     }
 }
 
-/// Stopping rules for the DPLL solvers, which can run for hours.
+/// Stopping rules for runs that can take minutes or hours.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Limits {
-    /// Give up after this many decisions.
+    /// DPLL solvers: give up after this many decisions.
     pub max_decisions: u64,
-    /// Give up after this many seconds (checked every 4096 decisions).
+    /// CDCL solvers: give up after this many conflicts.
+    pub max_conflicts: u64,
+    /// Give up after this many seconds (checked every 4096 decisions by
+    /// DPLL, every 1024 conflicts by CDCL).
     pub max_seconds: f64,
     /// Print a progress line to stderr at most every 10 seconds.
     pub progress: bool,
@@ -75,9 +83,25 @@ impl Default for Limits {
     fn default() -> Limits {
         Limits {
             max_decisions: u64::MAX,
+            max_conflicts: u64::MAX,
             max_seconds: f64::INFINITY,
             progress: false,
         }
+    }
+}
+
+impl Limits {
+    /// No limit except `seconds` of wall-clock time.
+    pub fn seconds(seconds: f64) -> Limits {
+        Limits {
+            max_seconds: seconds,
+            ..Limits::default()
+        }
+    }
+
+    /// The CDCL check, made after each conflict.
+    pub(crate) fn conflicts_exhausted(&self, conflicts: u64, start: &std::time::Instant) -> bool {
+        conflicts >= self.max_conflicts || (conflicts.is_multiple_of(1024) && start.elapsed().as_secs_f64() >= self.max_seconds)
     }
 }
 
@@ -107,6 +131,17 @@ impl Outcome {
 /// already on its second branch.
 pub fn explored_fraction(flipped: impl Iterator<Item = bool>) -> f64 {
     flipped.enumerate().filter(|&(_, f)| f).map(|(d, _)| 0.5f64.powi(d as i32 + 1)).sum()
+}
+
+impl Outcome {
+    /// `Some(model)`, `None` for UNSAT; panics on `Unknown` (only for runs without limits).
+    pub(crate) fn expect_decided(self) -> Option<Vec<bool>> {
+        match self {
+            Outcome::Sat(m) => Some(m),
+            Outcome::Unsat => None,
+            Outcome::Unknown => unreachable!("no limits were given"),
+        }
+    }
 }
 
 /// Solve with the strongest solver: CDCL with default options.

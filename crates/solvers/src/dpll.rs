@@ -14,16 +14,24 @@ use std::time::Instant;
 
 /// Solve `cnf` within `limits`.
 pub fn solve(cnf: &Cnf, limits: &Limits) -> (Outcome, Stats) {
-    let (outcome, stats, _) = run(cnf, limits, false);
+    let (outcome, stats, _, _) = run(cnf, limits, false);
     (outcome, stats)
 }
 
 /// Like [`solve`], also returning every decision literal (DIMACS) in order.
 pub fn solve_traced(cnf: &Cnf, limits: &Limits) -> (Outcome, Stats, Vec<i32>) {
-    run(cnf, limits, true)
+    let (outcome, stats, trace, _) = run(cnf, limits, true);
+    (outcome, stats, trace)
 }
 
-fn run(cnf: &Cnf, limits: &Limits, trace: bool) -> (Outcome, Stats, Vec<i32>) {
+/// Like [`solve`], also returning the fraction of the search tree refuted
+/// when the run stopped (see [`explored_fraction`]; 1 when decided).
+pub fn solve_explored(cnf: &Cnf, limits: &Limits) -> (Outcome, Stats, f64) {
+    let (outcome, stats, _, explored) = run(cnf, limits, false);
+    (outcome, stats, explored)
+}
+
+fn run(cnf: &Cnf, limits: &Limits, trace: bool) -> (Outcome, Stats, Vec<i32>, f64) {
     let mut s = Solver {
         clauses: cnf.clauses.clone(),
         value: vec![0; cnf.num_vars + 1],
@@ -32,13 +40,14 @@ fn run(cnf: &Cnf, limits: &Limits, trace: bool) -> (Outcome, Stats, Vec<i32>) {
         trace: trace.then(Vec::new),
         start: Instant::now(),
         last_report: 0,
+        explored: 1.0,
     };
     let outcome = match s.search(limits) {
         Some(true) => Outcome::Sat((1..=cnf.num_vars).map(|v| s.value[v] == 1).collect()),
         Some(false) => Outcome::Unsat,
         None => Outcome::Unknown,
     };
-    (outcome, s.stats, s.trace.unwrap_or_default())
+    (outcome, s.stats, s.trace.unwrap_or_default(), s.explored)
 }
 
 struct Solver {
@@ -49,6 +58,7 @@ struct Solver {
     trace: Option<Vec<i32>>,
     start: Instant,
     last_report: u64,
+    explored: f64, // set when a limit stops the search
 }
 
 impl Solver {
@@ -131,13 +141,12 @@ impl Solver {
                 let Some(v) = (1..=n).find(|&v| self.value[v] == 0) else {
                     return Some(true);
                 };
-                if self.stats.decisions >= limits.max_decisions {
+                let out_of_decisions = self.stats.decisions >= limits.max_decisions;
+                if out_of_decisions || ((self.stats.decisions + 1).is_multiple_of(4096) && !self.check_time(limits, &stack)) {
+                    self.explored = explored_fraction(stack.iter().map(|e| e.2));
                     return None;
                 }
                 self.stats.decisions += 1;
-                if self.stats.decisions.is_multiple_of(4096) && !self.check_time(limits, &stack) {
-                    return None;
-                }
                 if let Some(t) = &mut self.trace {
                     t.push(-(v as i32));
                 }

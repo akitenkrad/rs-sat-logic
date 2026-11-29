@@ -3,10 +3,11 @@
 //! usage: solve FILE.cnf [--algo dpll|dpll2wl|cdcl-basic|cdcl]
 //!              [--no-vsids] [--no-phase] [--no-restart] [--no-delete] [--no-minimize]
 //!              [--luby-unit N] [--seed N] [--proof FILE] [--binary]
-//!              [--max-decisions N] [--max-seconds S] [--progress]
+//!              [--max-decisions N] [--max-conflicts N] [--max-seconds S] [--progress]
 //!
-//! The CDCL flags apply to `cdcl`; `--proof` to `cdcl` and `cdcl-basic`; the
-//! limits to `dpll` and `dpll2wl`. Output follows the SAT competition style
+//! The CDCL flags apply to `cdcl`; `--proof` to `cdcl` and `cdcl-basic`;
+//! `--max-decisions` and `--progress` to `dpll` and `dpll2wl`; `--max-conflicts`
+//! to the CDCL solvers; `--max-seconds` to all. Output follows the SAT competition style
 //! (`s SATISFIABLE` / `s UNSATISFIABLE` / `s UNKNOWN`), with statistics as
 //! `c` lines; a found model is checked against the CNF.
 
@@ -55,6 +56,7 @@ fn main() {
     };
     let limits = Limits {
         max_decisions: number("--max-decisions", u64::MAX),
+        max_conflicts: number("--max-conflicts", u64::MAX),
         max_seconds: value_of("--max-seconds").map_or(f64::INFINITY, |s| s.parse().unwrap_or(f64::INFINITY)),
         progress: has("--progress"),
     };
@@ -73,8 +75,8 @@ fn main() {
     let (outcome, stats): (Outcome, Stats) = match algo.as_str() {
         "dpll" => dpll::solve(&cnf, &limits),
         "dpll2wl" => dpll2wl::solve(&cnf, &limits),
-        "cdcl-basic" => to_outcome(cdcl_basic::solve(&cnf, drat.as_mut())),
-        "cdcl" => to_outcome(cdcl::solve(&cnf, &options, drat.as_mut())),
+        "cdcl-basic" => cdcl_basic::solve_limited(&cnf, drat.as_mut(), &limits),
+        "cdcl" => cdcl::solve_limited(&cnf, &options, drat.as_mut(), &limits),
         other => {
             eprintln!("unknown --algo {other}");
             exit(2);
@@ -99,8 +101,4 @@ fn main() {
             println!("s UNKNOWN");
         }
     }
-}
-
-fn to_outcome((model, stats): (Option<Vec<bool>>, Stats)) -> (Outcome, Stats) {
-    (model.map_or(Outcome::Unsat, Outcome::Sat), stats)
 }

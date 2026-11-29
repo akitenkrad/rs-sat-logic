@@ -1,100 +1,8 @@
 //! Cross-checks between the four solvers.
 
+use crate::instances::{Rng, ramsey, random_3sat, schur, vdw};
 use crate::{Drat, Limits, Outcome, cdcl, cdcl_basic, dpll, dpll2wl};
 use sat_core::{Cnf, check_model, count_models};
-
-/// The instance generators of `prototype/gen.py`.
-fn schur(n: usize, k: usize) -> Cnf {
-    let v = |i: usize, c: usize| ((i - 1) * k + c) as i32;
-    let mut clauses: Vec<Vec<i32>> = (1..=n).map(|i| (1..=k).map(|c| v(i, c)).collect()).collect();
-    for a in 1..=n {
-        for b in a..=n.saturating_sub(a) {
-            for c in 1..=k {
-                clauses.push(vec![-v(a, c), -v(b, c), -v(a + b, c)]);
-            }
-        }
-    }
-    clauses.push(vec![v(1, 1)]);
-    Cnf { num_vars: n * k, clauses }
-}
-
-fn vdw(n: usize, k: usize) -> Cnf {
-    let mut clauses = Vec::new();
-    for a in 1..=n {
-        for d in 1..n {
-            if a + (k - 1) * d <= n {
-                let ap: Vec<i32> = (0..k).map(|j| (a + j * d) as i32).collect();
-                let negated: Vec<i32> = ap.iter().map(|&x| -x).collect();
-                clauses.push(ap);
-                clauses.push(negated);
-            }
-        }
-    }
-    clauses.push(vec![1]);
-    Cnf { num_vars: n, clauses }
-}
-
-fn ramsey(n: usize, k: usize) -> Cnf {
-    let mut edge = std::collections::BTreeMap::new();
-    for i in 0..n {
-        for j in i + 1..n {
-            let id = edge.len() as i32 + 1;
-            edge.insert((i, j), id);
-        }
-    }
-    let mut clauses = Vec::new();
-    for s in subsets(n, k) {
-        let es: Vec<i32> = pairs(&s).map(|p| edge[&p]).collect();
-        clauses.push(es.clone());
-        clauses.push(es.iter().map(|&x| -x).collect());
-    }
-    Cnf {
-        num_vars: edge.len(),
-        clauses,
-    }
-}
-
-fn subsets(n: usize, k: usize) -> Vec<Vec<usize>> {
-    if k == 0 {
-        return vec![vec![]];
-    }
-    let mut out = Vec::new();
-    for last in k - 1..n {
-        for mut s in subsets(last, k - 1) {
-            s.push(last);
-            out.push(s);
-        }
-    }
-    out.sort();
-    out
-}
-
-fn pairs(s: &[usize]) -> impl Iterator<Item = (usize, usize)> + '_ {
-    (0..s.len()).flat_map(move |i| (i + 1..s.len()).map(move |j| (s[i], s[j])))
-}
-
-/// Random 3-SAT with `m` clauses over `n` variables (distinct variables per clause).
-fn random_3sat(state: &mut u64, n: usize, m: usize) -> Cnf {
-    let mut next = |bound: usize| {
-        *state ^= *state << 13;
-        *state ^= *state >> 7;
-        *state ^= *state << 17;
-        (*state % bound as u64) as usize
-    };
-    let clauses = (0..m)
-        .map(|_| {
-            let mut vars: Vec<usize> = Vec::new();
-            while vars.len() < 3 {
-                let v = next(n) + 1;
-                if !vars.contains(&v) {
-                    vars.push(v);
-                }
-            }
-            vars.iter().map(|&v| if next(2) == 0 { v as i32 } else { -(v as i32) }).collect()
-        })
-        .collect();
-    Cnf { num_vars: n, clauses }
-}
 
 /// Run all four solvers (and the reference model counter); check that they
 /// agree and that every model satisfies the CNF. Returns satisfiability.
@@ -121,12 +29,12 @@ fn agree(cnf: &Cnf, name: &str) -> bool {
 
 #[test]
 fn random_3sat_near_the_threshold() {
-    let mut state = 0x5EED_2026_1129u64;
+    let mut rng = Rng::new(0x5EED_2026_1129);
     let (mut sat, mut unsat) = (0, 0);
     for i in 0..240 {
         let n = 12 + i % 9; // 12..=20 variables
         let m = (n as f64 * 4.26).round() as usize;
-        if agree(&random_3sat(&mut state, n, m), &format!("random #{i}")) {
+        if agree(&random_3sat(&mut rng, n, m), &format!("random #{i}")) {
             sat += 1;
         } else {
             unsat += 1;
@@ -137,9 +45,9 @@ fn random_3sat_near_the_threshold() {
 
 #[test]
 fn every_cdcl_option_combination_agrees() {
-    let mut state = 99u64;
+    let mut rng = Rng::new(99);
     for i in 0..64 {
-        let cnf = random_3sat(&mut state, 16, 68);
+        let cnf = random_3sat(&mut rng, 16, 68);
         let expected = count_models(&cnf).models > 0;
         let opts = cdcl::Options {
             vsids: i & 1 != 0,
@@ -232,4 +140,70 @@ fn dpll_limits_give_up() {
     assert_eq!(dpll2wl::solve(&cnf, &limits).0, Outcome::Unknown);
     let explored = crate::explored_fraction([false, true, true].into_iter());
     assert_eq!(explored, 0.25 + 0.125);
+}
+
+const OXISAT: &str = "/Users/akitenkrad/Documents/workspace/rust/rs-oxisat/target/release/oxisat";
+
+/// oxisat's answer (exit code 10 = SAT, 20 = UNSAT), or `None` if it is not installed.
+fn oxisat(cnf: &Cnf) -> Option<bool> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    if !std::path::Path::new(OXISAT).exists() {
+        return None;
+    }
+    let mut child = Command::new(OXISAT).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().ok()?;
+    child.stdin.take()?.write_all(sat_core::to_dimacs_string(cnf).as_bytes()).ok()?;
+    match child.wait().ok()?.code() {
+        Some(10) => Some(true),
+        Some(20) => Some(false),
+        other => panic!("oxisat exited with {other:?}"),
+    }
+}
+
+/// All four solvers give oxisat's answer, with valid models. Skipped (with a
+/// note) when oxisat is not installed.
+#[test]
+fn solvers_agree_with_oxisat() {
+    use crate::instances::pigeonhole;
+    let mut cases: Vec<(String, Cnf)> = vec![
+        ("schur-3-13".into(), schur(13, 3)),
+        ("schur-3-14".into(), schur(14, 3)),
+        ("vdw-2-4-34".into(), vdw(34, 4)),
+        ("vdw-2-4-35".into(), vdw(35, 4)),
+        ("ramsey-3-3-5".into(), ramsey(5, 3)),
+        ("ramsey-3-3-6".into(), ramsey(6, 3)),
+        ("php-6-5".into(), pigeonhole(6, 5)),
+        ("php-5-5".into(), pigeonhole(5, 5)),
+    ];
+    let mut rng = Rng::new(0x0815_2026);
+    for i in 0..200 {
+        let n = 20 + i % 31; // 20..=50 variables
+        let m = (n as f64 * 4.26).round() as usize;
+        cases.push((format!("random #{i} (n={n})"), random_3sat(&mut rng, n, m)));
+    }
+    let (mut sat, mut unsat) = (0, 0);
+    for (name, cnf) in &cases {
+        let Some(expected) = oxisat(cnf) else {
+            eprintln!("oxisat not found at {OXISAT}; skipping");
+            return;
+        };
+        let (d, _, trace1) = dpll::solve_traced(cnf, &Limits::default());
+        let (w, _, trace2) = dpll2wl::solve_traced(cnf, &Limits::default());
+        assert_eq!(trace1, trace2, "{name}: dpll and dpll2wl decided differently");
+        let answers = [
+            ("dpll", d.model().map(<[bool]>::to_vec)),
+            ("dpll2wl", w.model().map(<[bool]>::to_vec)),
+            ("cdcl_basic", cdcl_basic::solve(cnf, None).0),
+            ("cdcl", cdcl::solve(cnf, &cdcl::Options::default(), None).0),
+        ];
+        for (solver, model) in &answers {
+            assert_eq!(model.is_some(), expected, "{name}: {solver} disagrees with oxisat");
+            if let Some(m) = model {
+                assert!(check_model(cnf, m), "{name}: {solver} returned a wrong model");
+            }
+        }
+        if expected { sat += 1 } else { unsat += 1 }
+    }
+    eprintln!("agreed with oxisat on {} instances ({sat} SAT, {unsat} UNSAT)", cases.len());
+    assert!(sat >= 60 && unsat >= 60, "unbalanced: {sat} sat, {unsat} unsat");
 }

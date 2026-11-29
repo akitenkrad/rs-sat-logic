@@ -67,6 +67,8 @@ fn instances() -> Vec<(&'static str, Cnf)> {
         ("schur-2-5", schur::schur(5, 2)),
         ("schur-3-14", schur::schur(14, 3)),
         ("vdw-2-4-35", vdw::vdw(35, 4)),
+        ("php-7-6", solvers::instances::pigeonhole(7, 6)),
+        ("ramsey-3-3-6", solvers::instances::ramsey(6, 3)),
         ("random-60", random_unsat(60, 1)),
         // Large enough for the CDCL solver to delete learnt clauses.
         ("random-130", random_unsat(130, 7)),

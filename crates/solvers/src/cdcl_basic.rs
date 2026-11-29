@@ -3,28 +3,40 @@
 //! lowest unassigned variable (false first), never restarts, and keeps every
 //! learnt clause forever.
 
-use crate::Stats;
 use crate::drat::Drat;
 use crate::lit::{Lit, from_dimacs, val};
+use crate::{Limits, Outcome, Stats};
 use sat_core::Cnf;
+use std::time::Instant;
 
 /// Solve `cnf`, writing a DRAT proof (additions only) to `proof` if given.
-pub fn solve(cnf: &Cnf, mut proof: Option<&mut Drat>) -> (Option<Vec<bool>>, Stats) {
+pub fn solve(cnf: &Cnf, proof: Option<&mut Drat>) -> (Option<Vec<bool>>, Stats) {
+    let (outcome, stats) = solve_limited(cnf, proof, &Limits::default());
+    (outcome.expect_decided(), stats)
+}
+
+/// Like [`solve`], but gives up ([`Outcome::Unknown`]) when a conflict or
+/// time limit of `limits` is reached.
+pub fn solve_limited(cnf: &Cnf, mut proof: Option<&mut Drat>, limits: &Limits) -> (Outcome, Stats) {
     let mut s = Solver::new(cnf.num_vars);
     let mut ok = true;
     for c in &cnf.clauses {
         ok &= s.add_clause(c.iter().map(|&l| from_dimacs(l)).collect());
     }
-    let sat = if ok {
-        s.search(&mut proof)
+    let result = if ok {
+        s.search(&mut proof, limits)
     } else {
         if let Some(p) = proof {
             p.add(&[]); // the empty clause: the input itself is contradictory
         }
-        false
+        Some(false)
     };
-    let model = sat.then(|| s.value.iter().map(|&v| v == 1).collect());
-    (model, s.stats)
+    let outcome = match result {
+        Some(true) => Outcome::Sat(s.value.iter().map(|&v| v == 1).collect()),
+        Some(false) => Outcome::Unsat,
+        None => Outcome::Unknown,
+    };
+    (outcome, s.stats)
 }
 
 struct Solver {
@@ -121,6 +133,7 @@ impl Solver {
             let mut conflict = None;
             while i < ws.len() {
                 let ci = ws[i];
+                self.stats.watch_visits += 1;
                 let c = &mut self.clauses[ci];
                 if c[0] == false_lit {
                     c.swap(0, 1);
@@ -227,15 +240,20 @@ impl Solver {
         (learnt, bt)
     }
 
-    fn search(&mut self, proof: &mut Option<&mut Drat>) -> bool {
+    /// `Some(sat)` when decided, `None` when a limit is reached.
+    fn search(&mut self, proof: &mut Option<&mut Drat>, limits: &Limits) -> Option<bool> {
+        let start = Instant::now();
         loop {
             if let Some(confl) = self.propagate() {
                 self.stats.conflicts += 1;
                 if self.decision_level() == 0 {
                     if let Some(p) = proof.as_deref_mut() {
-                        p.add(&[]);
+                        p.add(&[]); // the empty clause
                     }
-                    return false;
+                    return Some(false);
+                }
+                if limits.conflicts_exhausted(self.stats.conflicts, &start) {
+                    return None;
                 }
                 let (learnt, bt) = self.analyze(confl);
                 if let Some(p) = proof.as_deref_mut() {
@@ -252,7 +270,7 @@ impl Solver {
                 }
             } else {
                 let Some(v) = (0..self.value.len()).find(|&v| self.value[v] == 0) else {
-                    return true;
+                    return Some(true);
                 };
                 self.stats.decisions += 1;
                 self.trail_lim.push(self.trail.len());
