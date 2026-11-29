@@ -1,0 +1,2 @@
+# Triangular peg solitaire: empty hole 4, any final hole
+start 4

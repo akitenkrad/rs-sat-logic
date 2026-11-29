@@ -1,0 +1,7 @@
+# Kakuro layout 6x6 (original): X = block, . = white
+XXXXXX
+X..X..
+X.....
+XX..XX
+X.....
+X..X..

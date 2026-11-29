@@ -1,0 +1,9 @@
+# Kakuro layout 8x8 (original): X = block, . = white
+XXXXXXXX
+X...XX..
+X....X..
+XX.....X
+XXX...XX
+X.....XX
+X..X....
+X..XX...

@@ -1,6 +1,7 @@
 //! Named puzzles encoded as SAT: each module has an instance type, `encode`,
 //! `decode`, an independent `verify`, and a pretty printer.
 
+pub mod cnf_util;
 pub mod kakuro;
 pub mod latin_square;
 pub mod minesweeper;

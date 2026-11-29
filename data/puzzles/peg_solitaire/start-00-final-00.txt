@@ -1,0 +1,3 @@
+# Triangular peg solitaire: empty hole 0, last peg must return to hole 0
+start 0
+final 0

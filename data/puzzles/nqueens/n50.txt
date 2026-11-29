@@ -1,0 +1,2 @@
+# N-Queens board size
+50

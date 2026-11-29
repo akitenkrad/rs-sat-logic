@@ -1,0 +1,11 @@
+# Sudoku 9x9, 30 givens; unique solution (checked during generation)
+# generate(3, 202, 30, true)
+.....9..8
+2..867...
+6.713..95
+...3.89..
+92..7.4.3
+.....1.5.
+.....3.27
+......1..
+.93.52...
