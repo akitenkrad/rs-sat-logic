@@ -1,7 +1,0 @@
-c conflicts: 771273
-c decisions: 950470
-c propagations: 28391011
-c restarts: 1630
-c deleted: 732897
-c time: 10.806 s
-s UNSATISFIABLE

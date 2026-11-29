@@ -3,10 +3,10 @@
 //! Variable numbering (rows, columns 0-based; digits `d = 1..=n`):
 //!
 //! ```text
-//! x(r, c, d) = (r * n + c) * n + (d - 1) + 1     "cell (r, c) holds digit d"
+//! x(r, c, d) = (r * n + c) * n + (d - 1)     "cell (r, c) holds digit d"
 //! ```
 //!
-//! so a 9×9 Sudoku uses variables `1..=729`. Clauses (all "exactly one" are
+//! (0-based; DIMACS adds 1), so a 9×9 Sudoku uses variables `0..729`. Clauses (all "exactly one" are
 //! pairwise, no auxiliary variables):
 //! * each cell holds exactly one digit;
 //! * each digit appears exactly once in every row, every column and every box;
@@ -16,8 +16,8 @@
 //! ("at most once" would suffice), but they let unit propagation find
 //! *hidden singles*, which is what makes easy puzzles solvable without guessing.
 
-use crate::cnf_util::{self, CnfBuilder, SplitMix64};
-use sat_core::Cnf;
+use encode::{AmoEncoding, CnfExt, SplitMix64, cnf_with_vars, exactly_one};
+use oxisat::{Cnf, Lit, Var};
 
 /// A Sudoku puzzle: `cells[r * n + c]` is a given digit or `None`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,9 +102,9 @@ fn parse_cell(tok: &str, n: usize) -> Result<Option<u8>, String> {
     }
 }
 
-/// DIMACS variable for "cell (r, c) holds digit d" in an `n × n` grid.
-pub fn var(n: usize, r: usize, c: usize, d: usize) -> i32 {
-    ((r * n + c) * n + d) as i32
+/// The literal "cell (r, c) holds digit d" (`d` in `1..=n`) in an `n × n` grid.
+pub fn var(n: usize, r: usize, c: usize, d: usize) -> Lit {
+    Var(((r * n + c) * n + d - 1) as u32).pos_lit()
 }
 
 /// The cells of every row, column and box ("units"), as lists of `(r, c)`.
@@ -121,41 +121,41 @@ pub fn units(box_size: usize) -> Vec<Vec<(usize, usize)>> {
 }
 
 /// The Sudoku rules for an empty `n × n` grid, without givens.
-fn encode_rules(box_size: usize) -> CnfBuilder {
+fn encode_rules(box_size: usize) -> Cnf {
     let n = box_size * box_size;
-    let mut b = CnfBuilder::with_vars(n * n * n);
+    let mut cnf = cnf_with_vars(n * n * n);
     for r in 0..n {
         for c in 0..n {
-            let digits: Vec<i32> = (1..=n).map(|d| var(n, r, c, d)).collect();
-            b.exactly_one(&digits);
+            let digits: Vec<Lit> = (1..=n).map(|d| var(n, r, c, d)).collect();
+            exactly_one(&mut cnf, &digits, AmoEncoding::Pairwise);
         }
     }
     for unit in units(box_size) {
         for d in 1..=n {
-            let places: Vec<i32> = unit.iter().map(|&(r, c)| var(n, r, c, d)).collect();
-            b.exactly_one(&places);
+            let places: Vec<Lit> = unit.iter().map(|&(r, c)| var(n, r, c, d)).collect();
+            exactly_one(&mut cnf, &places, AmoEncoding::Pairwise);
         }
     }
-    b
+    cnf
 }
 
 /// Encode the puzzle: the rules plus one unit clause per given.
 pub fn encode(inst: &Sudoku) -> Cnf {
     let n = inst.side();
-    let mut b = encode_rules(inst.box_size);
+    let mut cnf = encode_rules(inst.box_size);
     for (i, cell) in inst.cells.iter().enumerate() {
         if let Some(d) = cell {
-            b.add_unit(var(n, i / n, i % n, *d as usize));
+            cnf.add_unit(var(n, i / n, i % n, *d as usize));
         }
     }
-    b.build()
+    cnf
 }
 
 /// Read the digit of each cell from a model.
 pub fn decode(inst: &Sudoku, model: &[bool]) -> Grid {
     let n = inst.side();
     let values = (0..n * n)
-        .map(|i| (1..=n).find(|&d| model[var(n, i / n, i % n, d) as usize - 1]).unwrap_or(0) as u8)
+        .map(|i| (1..=n).find(|&d| model[var(n, i / n, i % n, d).var().index()]).unwrap_or(0) as u8)
         .collect();
     Grid { values }
 }
@@ -222,23 +222,29 @@ pub fn render_instance(inst: &Sudoku) -> String {
     draw(inst.box_size, |i| inst.cells[i])
 }
 
-/// Solve with the series' SAT solver.
+/// Solve with oxisat.
 pub fn solve(inst: &Sudoku) -> Option<Grid> {
-    solvers::solve(&encode(inst)).map(|m| decode(inst, &m))
+    encode::solve(&encode(inst)).map(|m| decode(inst, &m))
+}
+
+/// The `n³` cell–digit variables (the decision variables).
+pub fn cell_vars(inst: &Sudoku) -> Vec<Var> {
+    let n = inst.side();
+    encode::first_vars(n * n * n)
 }
 
 /// Count solutions (up to `limit`) with blocking clauses on the `x` variables.
 pub fn count_solutions(inst: &Sudoku, limit: usize) -> usize {
-    let n = inst.side();
-    cnf_util::count_models(&encode(inst), &cnf_util::first_vars(n * n * n), limit)
+    encode::count_models(&encode(inst), &cell_vars(inst), limit)
 }
 
-/// True when unit propagation alone (no decisions) fills every cell.
+/// True when unit propagation alone (no decisions) fills every cell
+/// ([`encode::brute::propagate_units`], independent of oxisat).
 pub fn solvable_by_propagation(inst: &Sudoku) -> bool {
     let n = inst.side();
-    match cnf_util::propagate_units(&encode(inst)) {
+    match encode::brute::propagate_units(&encode(inst)) {
         None => false,
-        Some(value) => (0..n * n).all(|i| (1..=n).any(|d| value[var(n, i / n, i % n, d) as usize - 1] == Some(true))),
+        Some(value) => (0..n * n).all(|i| (1..=n).any(|d| value[var(n, i / n, i % n, d).var().index()] == Some(true))),
     }
 }
 
@@ -302,8 +308,8 @@ pub fn generate(box_size: usize, seed: u64, target_givens: usize, require_unique
 fn has_other_solution(inst: &Sudoku, i: usize, value: u8) -> bool {
     let n = inst.side();
     let mut cnf = encode(inst);
-    cnf.clauses.push(vec![-var(n, i / n, i % n, value as usize)]);
-    solvers::solve(&cnf).is_some()
+    cnf.add_unit(!var(n, i / n, i % n, value as usize));
+    encode::solve(&cnf).is_some()
 }
 
 /// Bundled instances from `data/puzzles/sudoku/` (each file's header says how
@@ -396,8 +402,8 @@ mod tests {
     fn bundled_9x9_instances_are_unique_and_verify() {
         for (name, inst) in instances().into_iter().filter(|(_, s)| s.box_size == 3) {
             let cnf = encode(&inst);
-            let model = solvers::solve(&cnf).expect("satisfiable");
-            assert!(sat_core::check_model(&cnf, &model), "{name}");
+            let model = encode::solve(&cnf).expect("satisfiable");
+            assert!(oxisat::check_model(&cnf, &model).is_ok(), "{name}");
             verify(&inst, &decode(&inst, &model)).unwrap();
             assert_eq!(count_solutions(&inst, 2), 1, "{name} must be unique");
         }
@@ -413,18 +419,16 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "slow; run with --release -- --ignored"]
     fn large_bundled_instances_solve_and_verify() {
         for (name, inst) in instances().into_iter().filter(|(_, s)| s.box_size > 3) {
             let cnf = encode(&inst);
-            let model = solvers::solve(&cnf).expect("satisfiable");
-            assert!(sat_core::check_model(&cnf, &model), "{name}");
+            let model = encode::solve(&cnf).expect("satisfiable");
+            assert!(oxisat::check_model(&cnf, &model).is_ok(), "{name}");
             verify(&inst, &decode(&inst, &model)).unwrap();
         }
     }
 
     #[test]
-    #[ignore = "slow; run with --release -- --ignored"]
     fn large_bundled_instances_are_unique() {
         for (name, inst) in instances().into_iter().filter(|(_, s)| s.box_size > 3) {
             assert_eq!(count_solutions(&inst, 2), 1, "{name} must be unique");

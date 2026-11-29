@@ -19,9 +19,11 @@
 //! solution has exactly `T = 13` steps. Let `M = 36` be the number of jumps.
 //!
 //! ```text
-//! peg(t, h)  = t * 15 + h + 1                    t = 0..=13, h = 0..15   (vars 1..=210)
-//! move(t, m) = 210 + t * 36 + m + 1              t = 0..13,  m = 0..36   (vars 211..=678)
+//! peg(t, h)  = t * 15 + h                    t = 0..=13, h = 0..15   (vars 0..210)
+//! move(t, m) = 210 + t * 36 + m              t = 0..13,  m = 0..36   (vars 210..678)
 //! ```
+//!
+//! (0-based variables; DIMACS adds 1.)
 //!
 //! * initial state: unit clauses for `peg(0, h)` (`¬peg(0, start)`);
 //! * exactly one move per step;
@@ -34,8 +36,8 @@
 //!
 //! The final peg count needs no clause: 14 pegs minus 13 jumps is 1.
 
-use crate::cnf_util::CnfBuilder;
-use sat_core::Cnf;
+use encode::{AmoEncoding, CnfExt, cnf_with_vars, exactly_one};
+use oxisat::{Cnf, Lit, Var};
 
 /// Number of holes on the board.
 pub const HOLES: usize = 15;
@@ -121,53 +123,58 @@ pub fn parse(text: &str) -> Result<PegSolitaire, String> {
     Ok(PegSolitaire { start, final_hole })
 }
 
-/// DIMACS variable "hole `h` has a peg after `t` jumps".
-pub fn peg_var(t: usize, h: usize) -> i32 {
-    (t * HOLES + h + 1) as i32
+/// The literal "hole `h` has a peg after `t` jumps".
+pub fn peg_var(t: usize, h: usize) -> Lit {
+    Var((t * HOLES + h) as u32).pos_lit()
 }
 
-/// DIMACS variable "jump number `m` is made at step `t`".
-pub fn move_var(t: usize, m: usize) -> i32 {
-    ((STEPS + 1) * HOLES + t * NUM_MOVES + m + 1) as i32
+/// The literal "jump number `m` is made at step `t`".
+pub fn move_var(t: usize, m: usize) -> Lit {
+    Var(((STEPS + 1) * HOLES + t * NUM_MOVES + m) as u32).pos_lit()
+}
+
+/// The `13 × 36` move variables: a solution is determined by them.
+pub fn move_vars() -> Vec<Var> {
+    (0..STEPS).flat_map(|t| (0..NUM_MOVES).map(move |m| move_var(t, m).var())).collect()
 }
 
 /// Encode "from the board with only `start` empty, reach one peg
 /// (in `final_hole`, if given) in 13 jumps".
 pub fn encode_from(start: usize, final_hole: Option<usize>) -> Cnf {
     let moves = all_moves();
-    let mut b = CnfBuilder::with_vars((STEPS + 1) * HOLES + STEPS * moves.len());
+    let mut cnf = cnf_with_vars((STEPS + 1) * HOLES + STEPS * moves.len());
     for h in 0..HOLES {
-        b.add_unit(if h == start { -peg_var(0, h) } else { peg_var(0, h) });
+        cnf.add_unit(if h == start { !peg_var(0, h) } else { peg_var(0, h) });
     }
     for t in 0..STEPS {
-        let step: Vec<i32> = (0..moves.len()).map(|m| move_var(t, m)).collect();
-        b.exactly_one(&step);
+        let step: Vec<Lit> = (0..moves.len()).map(|m| move_var(t, m)).collect();
+        exactly_one(&mut cnf, &step, AmoEncoding::Pairwise);
         for (m, mv) in moves.iter().enumerate() {
-            add_move_clauses(&mut b, t, move_var(t, m), mv);
+            add_move_clauses(&mut cnf, t, move_var(t, m), mv);
         }
-        add_frame_axioms(&mut b, t, &moves);
+        add_frame_axioms(&mut cnf, t, &moves);
     }
     if let Some(f) = final_hole {
-        b.add_unit(peg_var(STEPS, f));
+        cnf.add_unit(peg_var(STEPS, f));
     }
-    b.build()
+    cnf
 }
 
 /// Preconditions and effects of one jump at step `t`.
-fn add_move_clauses(b: &mut CnfBuilder, t: usize, mv_var: i32, mv: &Move) {
-    let before = [peg_var(t, mv.from), peg_var(t, mv.over), -peg_var(t, mv.to)];
-    let after = [-peg_var(t + 1, mv.from), -peg_var(t + 1, mv.over), peg_var(t + 1, mv.to)];
+fn add_move_clauses(cnf: &mut Cnf, t: usize, mv_var: Lit, mv: &Move) {
+    let before = [peg_var(t, mv.from), peg_var(t, mv.over), !peg_var(t, mv.to)];
+    let after = [!peg_var(t + 1, mv.from), !peg_var(t + 1, mv.over), peg_var(t + 1, mv.to)];
     for lit in before.into_iter().chain(after) {
-        b.add_implies(mv_var, lit);
+        cnf.add_implies(mv_var, lit);
     }
 }
 
 /// A hole may change between `t` and `t + 1` only through a jump that touches it.
-fn add_frame_axioms(b: &mut CnfBuilder, t: usize, moves: &[Move]) {
+fn add_frame_axioms(cnf: &mut Cnf, t: usize, moves: &[Move]) {
     for h in 0..HOLES {
         let (now, next) = (peg_var(t, h), peg_var(t + 1, h));
-        let mut emptied = vec![-now, next];
-        let mut filled = vec![now, -next];
+        let mut emptied = vec![!now, next];
+        let mut filled = vec![now, !next];
         for (m, mv) in moves.iter().enumerate() {
             if mv.from == h || mv.over == h {
                 emptied.push(move_var(t, m));
@@ -176,8 +183,8 @@ fn add_frame_axioms(b: &mut CnfBuilder, t: usize, moves: &[Move]) {
                 filled.push(move_var(t, m));
             }
         }
-        b.add_clause(emptied);
-        b.add_clause(filled);
+        cnf.add_clause(emptied);
+        cnf.add_clause(filled);
     }
 }
 
@@ -190,7 +197,7 @@ pub fn encode(inst: &PegSolitaire) -> Cnf {
 pub fn decode(_inst: &PegSolitaire, model: &[bool]) -> Moves {
     let all = all_moves();
     let moves = (0..STEPS)
-        .filter_map(|t| (0..all.len()).find(|&m| model[move_var(t, m) as usize - 1]).map(|m| all[m]))
+        .filter_map(|t| (0..all.len()).find(|&m| model[move_var(t, m).var().index()]).map(|m| all[m]))
         .collect();
     Moves { moves }
 }
@@ -253,20 +260,19 @@ pub fn render(inst: &PegSolitaire, sol: &Moves) -> String {
     out
 }
 
-/// Solve with the series' SAT solver.
+/// Solve with oxisat.
 pub fn solve(inst: &PegSolitaire) -> Option<Moves> {
-    solvers::solve(&encode(inst)).map(|m| decode(inst, &m))
+    encode::solve(&encode(inst)).map(|m| decode(inst, &m))
 }
 
 /// Count distinct jump sequences (up to `limit`), blocking on the move variables.
 pub fn count_solutions(inst: &PegSolitaire, limit: usize) -> usize {
-    let vars: Vec<i32> = (0..STEPS).flat_map(|t| (0..NUM_MOVES).map(move |m| move_var(t, m))).collect();
-    crate::cnf_util::count_models(&encode(inst), &vars, limit)
+    encode::count_models(&encode(inst), &move_vars(), limit)
 }
 
 /// For each starting hole `0..15`, whether SAT finds a way down to one peg.
 pub fn solvable_starts() -> Vec<bool> {
-    (0..HOLES).map(|s| solvers::solve(&encode_from(s, None)).is_some()).collect()
+    (0..HOLES).map(|s| encode::solve(&encode_from(s, None)).is_some()).collect()
 }
 
 /// Bundled instances from `data/puzzles/peg_solitaire/`.
@@ -333,8 +339,8 @@ mod tests {
     fn bundled_instances_replay() {
         for (name, inst) in instances() {
             let cnf = encode(&inst);
-            let model = solvers::solve(&cnf).unwrap_or_else(|| panic!("{name} is solvable"));
-            assert!(sat_core::check_model(&cnf, &model), "{name}");
+            let model = encode::solve(&cnf).unwrap_or_else(|| panic!("{name} is solvable"));
+            assert!(oxisat::check_model(&cnf, &model).is_ok(), "{name}");
             let sol = decode(&inst, &model);
             assert_eq!(sol.moves.len(), STEPS);
             verify(&inst, &sol).unwrap();
@@ -356,19 +362,18 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "an UNSAT planning instance: about 20 s in release; run with --release -- --ignored"]
     fn unreachable_final_hole_is_unsat() {
         // From hole 4 the last peg can only end in hole 12.
         assert!(!search(4, Some(0)));
-        assert!(solvers::solve(&encode_from(4, Some(0))).is_none());
+        assert!(encode::solve(&encode_from(4, Some(0))).is_none());
     }
 
     #[test]
-    #[ignore = "about 160 UNSAT planning instances; takes hours with the series' solver"]
+    #[ignore = "225 planning instances, many UNSAT; slow; run with --release -- --ignored"]
     fn every_start_final_pair_agrees_with_exhaustive_search() {
         for s in 0..HOLES {
             for f in 0..HOLES {
-                let sat = solvers::solve(&encode_from(s, Some(f))).is_some();
+                let sat = encode::solve(&encode_from(s, Some(f))).is_some();
                 assert_eq!(sat, search(s, Some(f)), "start {s} final {f}");
             }
         }

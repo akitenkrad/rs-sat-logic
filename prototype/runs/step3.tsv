@@ -1,9 +1,0 @@
-solver	cnf	result	wall_s	conflicts	decisions	model	last_progress
-cdcl_basic	schur-3-13	SAT	0.14	5	16	OK	
-cdcl_basic	schur-3-14	UNSAT	0.00	44	74		
-cdcl_basic	vdw-2-4-34	SAT	0.00	73	80	OK	
-cdcl_basic	vdw-2-4-35	UNSAT	0.00	253	252		
-cdcl_basic	ramsey-4-4-17	SAT	2.36	122918	349938	OK	
-cdcl_basic	schur-4-44	SAT	0.35	37124	61413	OK	
-cdcl_basic	schur-4-45	UNSAT	177.14	521635	837887		
-cdcl_basic	ramsey-4-4-18	TIMEOUT(120s)	120.01	-	-		

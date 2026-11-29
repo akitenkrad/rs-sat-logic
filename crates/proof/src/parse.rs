@@ -1,8 +1,8 @@
 //! Parsing DRAT proofs, text or binary, without panicking on bad input.
 
-use crate::{Lit, from_dimacs};
+use oxisat::Lit;
 
-/// One proof step: an added lemma or a deletion, with internal literals.
+/// One proof step: an added lemma or a deletion.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Step {
     pub deletion: bool,
@@ -12,8 +12,8 @@ pub struct Step {
 /// Parse a DRAT proof. Binary is assumed if the first byte is `a` or one of
 /// the first 64 bytes is neither printable ASCII nor whitespace.
 ///
-/// Variables must lie in `1..=num_vars` (the solvers in this series never
-/// introduce new variables; a RUP-only checker gains nothing from them).
+/// Variables must lie in `1..=num_vars` (oxisat never introduces new
+/// variables in its proofs; a RUP-only checker gains nothing from them).
 /// On error returns the 0-based index of the step being read and a reason.
 pub fn parse_proof(bytes: &[u8], num_vars: usize) -> Result<Vec<Step>, (usize, String)> {
     let binary = bytes.first() == Some(&b'a') || bytes.iter().take(64).any(|&b| !(b.is_ascii_graphic() || b.is_ascii_whitespace()));
@@ -65,7 +65,7 @@ fn parse_binary(bytes: &[u8], num_vars: usize) -> Result<Vec<Step>, (usize, Stri
             if var > num_vars as u64 {
                 return err(&format!("variable {var} exceeds the formula's {num_vars} variables"));
             }
-            lits.push(u as usize - 2);
+            lits.push(Lit(u as u32 - 2));
         }
         steps.push(Step { deletion, lits });
     }
@@ -104,7 +104,7 @@ fn parse_text(bytes: &[u8], num_vars: usize) -> Result<Vec<Step>, (usize, String
             if l.unsigned_abs() > num_vars as u64 {
                 return err(format!("variable {} exceeds the formula's {num_vars} variables", l.abs()));
             }
-            lits.push(from_dimacs(l));
+            lits.push(Lit::from_dimacs(l as i32).expect("non-zero and in range"));
         }
         if !terminated {
             return err("step without the terminating 0 (truncated?)".to_string());

@@ -3,8 +3,8 @@
 //! shown not colourable).
 
 use encode::schur;
+use encode::write_dimacs;
 use episodes::{heading, out_path, print_table};
-use sat_core::write_dimacs;
 
 fn main() {
     println!("# Episode 0: Schur numbers");
@@ -39,4 +39,6 @@ fn main() {
     }
     print_table(&["file", "n", "variables", "clauses"], &rows);
     println!("\nS(4) = 44 means: schur-4-44.cnf is satisfiable and schur-4-45.cnf is not.");
+    println!("With the oxisat CLI: `oxisat out/schur-4-44.cnf` prints `s SATISFIABLE` (exit code 10),");
+    println!("and `oxisat --proof out/schur-4-45.drat out/schur-4-45.cnf` prints `s UNSATISFIABLE` (exit code 20).");
 }

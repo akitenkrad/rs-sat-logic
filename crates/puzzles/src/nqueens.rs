@@ -1,7 +1,8 @@
 //! N-Queens: place `n` queens on an `n × n` board so that no two attack each other.
 //!
-//! Variable numbering: `q(r, c) = r * n + c + 1` is true when a queen stands
-//! on row `r`, column `c` (both 0-based). There are no auxiliary variables.
+//! Variable numbering: variable `q(r, c) = r * n + c` (0-based; DIMACS
+//! `r * n + c + 1`) is true when a queen stands on row `r`, column `c` (both
+//! 0-based). There are no auxiliary variables.
 //!
 //! Clauses:
 //! * every row holds exactly one queen;
@@ -10,8 +11,9 @@
 //! "Exactly one per row" already gives `n` queens, so the columns need only
 //! "at most one".
 
-use crate::cnf_util::{self, CnfBuilder};
-use sat_core::Cnf;
+use encode::cardinality::amo_pairwise;
+use encode::{AmoEncoding, cnf_with_vars, exactly_one};
+use oxisat::{Cnf, Lit, Var};
 
 /// An N-Queens instance: just the board size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,26 +44,31 @@ pub fn parse(text: &str) -> Result<NQueens, String> {
     }
 }
 
-/// DIMACS variable for "a queen on (r, c)".
-pub fn var(n: usize, r: usize, c: usize) -> i32 {
-    (r * n + c + 1) as i32
+/// The literal "a queen on (r, c)".
+pub fn var(n: usize, r: usize, c: usize) -> Lit {
+    Var((r * n + c) as u32).pos_lit()
+}
+
+/// The `n²` board variables (the decision variables).
+pub fn board_vars(n: usize) -> Vec<Var> {
+    encode::first_vars(n * n)
 }
 
 /// Encode N-Queens for an `n × n` board.
 pub fn encode_n(n: usize) -> Cnf {
-    let mut b = CnfBuilder::with_vars(n * n);
+    let mut cnf = cnf_with_vars(n * n);
     for r in 0..n {
-        let row: Vec<i32> = (0..n).map(|c| var(n, r, c)).collect();
-        b.exactly_one(&row);
+        let row: Vec<Lit> = (0..n).map(|c| var(n, r, c)).collect();
+        exactly_one(&mut cnf, &row, AmoEncoding::Pairwise);
     }
     for c in 0..n {
-        let col: Vec<i32> = (0..n).map(|r| var(n, r, c)).collect();
-        b.at_most_one(&col);
+        let col: Vec<Lit> = (0..n).map(|r| var(n, r, c)).collect();
+        amo_pairwise(&mut cnf, &col);
     }
     for diag in diagonals(n) {
-        b.at_most_one(&diag);
+        amo_pairwise(&mut cnf, &diag);
     }
-    b.build()
+    cnf
 }
 
 /// Encode an instance (same as [`encode_n`]).
@@ -69,9 +76,9 @@ pub fn encode(inst: &NQueens) -> Cnf {
     encode_n(inst.n)
 }
 
-/// All diagonals of both directions with at least two squares, as variable lists.
+/// All diagonals of both directions with at least two squares, as literal lists.
 /// A "\" diagonal has constant `r - c`, a "/" diagonal constant `r + c`.
-fn diagonals(n: usize) -> Vec<Vec<i32>> {
+fn diagonals(n: usize) -> Vec<Vec<Lit>> {
     let mut diags = Vec::new();
     for d in 0..2 * n - 1 {
         let mut down = Vec::new(); // r - c = d - (n - 1)
@@ -93,7 +100,7 @@ fn diagonals(n: usize) -> Vec<Vec<i32>> {
 pub fn decode(inst: &NQueens, model: &[bool]) -> Placement {
     let n = inst.n;
     let cols = (0..n)
-        .map(|r| (0..n).find(|&c| model[var(n, r, c) as usize - 1]).unwrap_or(usize::MAX))
+        .map(|r| (0..n).find(|&c| model[var(n, r, c).var().index()]).unwrap_or(usize::MAX))
         .collect();
     Placement { cols }
 }
@@ -132,14 +139,14 @@ pub fn render(inst: &NQueens, sol: &Placement) -> String {
     out
 }
 
-/// Solve with the series' SAT solver.
+/// Solve with oxisat.
 pub fn solve(inst: &NQueens) -> Option<Placement> {
-    solvers::solve(&encode(inst)).map(|m| decode(inst, &m))
+    encode::solve(&encode(inst)).map(|m| decode(inst, &m))
 }
 
 /// Count solutions with blocking clauses on the `n²` board variables, up to `limit`.
 pub fn count_solutions(inst: &NQueens, limit: usize) -> usize {
-    cnf_util::count_models(&encode(inst), &cnf_util::first_vars(inst.n * inst.n), limit)
+    encode::count_models(&encode(inst), &board_vars(inst.n), limit)
 }
 
 /// Count all solutions by SAT: solve, block the answer, repeat until UNSAT.
@@ -206,8 +213,8 @@ mod tests {
     fn bundled_instances_solve_and_verify() {
         for (name, inst) in instances() {
             let cnf = encode(&inst);
-            let model = solvers::solve(&cnf).expect("satisfiable");
-            assert!(sat_core::check_model(&cnf, &model), "{name}");
+            let model = encode::solve(&cnf).expect("satisfiable");
+            assert!(oxisat::check_model(&cnf, &model).is_ok(), "{name}");
             verify(&inst, &decode(&inst, &model)).unwrap();
         }
         assert!(solve(&NQueens { n: 3 }).is_none());

@@ -5,10 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-sat-core = { path = "../sat-core" }
-logic = { path = "../logic" }
-encode = { path = "../encode" }
-resolution = { path = "../resolution" }
-solvers = { path = "../solvers" }
-proof = { path = "../proof" }
-puzzles = { path = "../puzzles" }
+oxisat.workspace = true
+encode.workspace = true
+logic.workspace = true
+resolution.workspace = true
+proof.workspace = true
+puzzles.workspace = true

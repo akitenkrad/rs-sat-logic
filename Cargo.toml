@@ -8,5 +8,13 @@ edition = "2024"
 license = "MIT"
 repository = "https://github.com/akitenkrad/rs-sat-logic"
 
+[workspace.dependencies]
+oxisat = { git = "https://github.com/akitenkrad/rs-oxisat", rev = "7797c63c9af77ad6cde4fa8e5ea543599ed73705" }
+encode = { path = "crates/encode" }
+logic = { path = "crates/logic" }
+resolution = { path = "crates/resolution" }
+proof = { path = "crates/proof" }
+puzzles = { path = "crates/puzzles" }
+
 [profile.release]
 debug = false

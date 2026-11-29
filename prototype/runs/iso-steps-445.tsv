@@ -1,3 +1,0 @@
-solver	cnf	result	wall_s	conflicts	decisions	model	last_progress
-dpll2wl	schur-4-45	UNSAT	42.49	-	123077362		
-cdcl_basic	schur-4-45	UNSAT	153.66	521635	837887		

@@ -1,226 +1,236 @@
-//! Episode 9: the search strategy of CDCL. VSIDS with phase saving, Luby
-//! restarts, LBD deletion and minimisation; Schur S(4) n = 45 refuted in
-//! seconds; an ablation table; ramsey-4-4-17 where the static order fails;
-//! heavy-tailed runtimes on quasigroup completion with and without restarts.
+//! Episode 9: the search strategy of CDCL, measured by switching oxisat's
+//! options and components: Schur S(4), n = 45 with each technique switched off
+//! in turn; ramsey-4-4-17 with a self-made static order (`StaticOrder`, a
+//! `BranchHeuristic` plugged in with `Solver::with_components`) with and
+//! without phase saving; heavy-tailed runtimes on quasigroup completion with
+//! and without restarts.
 //!
-//! usage: ep09 [--sections full,ablation,ramsey,qcp] [--seeds N] [--limit SECONDS] [--configs a,b,...]
-//!             [--qcp-order N] [--qcp-holes F] [--qcp-instances N] [--qcp-seeds N] [--qcp-conflicts N]
-//!   --sections       which parts to run (default: all four)
-//!   --seeds          solver seeds for the full configuration on schur-4-45 (default 1)
-//!   --limit          time limit per ablation run (default 30)
-//!   --configs        ablation configurations to run (default: all; names as printed)
-//!   --qcp-*          the quasigroup-completion experiment (defaults: order 30, holes 0.42,
-//!                    5 instances × 6 solver seeds, 50000 conflicts per run)
-//! Set OXISAT=/path/to/oxisat to compare with oxisat on schur-4-45.
+//! usage: ep09 [--sections full,ablation,ramsey,qcp] [--seeds N] [--seconds S]
+//!             [--ramsey-conflicts N] [--qcp-order N] [--qcp-holes F]
+//!             [--qcp-instances N] [--qcp-seeds N] [--qcp-conflicts N]
+//!   --sections          which parts to run (default: all four, comma-separated)
+//!   --seeds             random seeds for the default solver on schur-4-45 (default 1)
+//!   --seconds           time limit per ablation run (default 30)
+//!   --ramsey-conflicts  conflict limit per ramsey-4-4-17 run (default 300000)
+//!   --qcp-*             quasigroup completion (defaults: order 30, holes 0.42,
+//!                       5 instances × 6 seeds, 50000 conflicts per run)
 
-use episodes::{group, heading, print_table, timed};
+use encode::{ramsey, schur};
+use episodes::limits::{Args, Budget, Outcome, Run, run_default, run_with};
+use episodes::static_order::StaticOrder;
+use episodes::{group, heading, print_table, secs};
+use oxisat::{ActivityReduction, Cnf, Glucose, LbdReduction, Luby, SolverOptions, Vmtf, Vsids};
 use puzzles::latin_square;
-use sat_core::{Cnf, check_model};
-use solvers::instances::{ramsey, schur};
-use solvers::{Limits, Outcome, Stats, cdcl};
-use std::process::Command;
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let arg = |flag: &str| -> Option<String> {
-        let i = args.iter().position(|a| a == flag)?;
-        Some(args.get(i + 1).unwrap_or_else(|| panic!("{flag} needs a value")).clone())
-    };
-    let num = |flag: &str, default: f64| -> f64 { arg(flag).map_or(default, |v| v.parse().unwrap_or_else(|_| panic!("{flag}: not a number"))) };
-    let sections = arg("--sections").unwrap_or("full,ablation,ramsey,qcp".into());
-    let run = |name: &str| sections.split(',').any(|s| s == name);
+    let args = Args::parse();
+    let wanted: Vec<String> = args_sections(&args).split(',').map(str::to_string).collect();
+    let run = |name: &str| wanted.iter().any(|s| s == name);
     println!("# Episode 9: VSIDS, phase saving, restarts, deletion and minimisation");
     if run("full") {
-        full_solver(num("--seeds", 1.0) as u64);
+        full_solver(args.u64("seeds", 1));
     }
     if run("ablation") {
-        let only: Option<Vec<String>> = arg("--configs").map(|s| s.split(',').map(str::to_string).collect());
-        ablation(num("--limit", 30.0), only.as_deref());
+        ablation(args.f64("seconds", 30.0));
     }
     if run("ramsey") {
-        ramsey_static_versus_vsids();
+        ramsey_static_versus_vsids(args.u64("ramsey-conflicts", 300_000));
     }
     if run("qcp") {
         heavy_tails(&Qcp {
-            order: num("--qcp-order", 30.0) as usize,
-            holes: num("--qcp-holes", 0.42),
-            instances: num("--qcp-instances", 5.0) as u64,
-            seeds: num("--qcp-seeds", 6.0) as u64,
-            conflicts: num("--qcp-conflicts", 50_000.0) as u64,
+            order: args.u64("qcp-order", 30) as usize,
+            holes: args.f64("qcp-holes", 0.42),
+            instances: args.u64("qcp-instances", 5),
+            seeds: args.u64("qcp-seeds", 6),
+            conflicts: args.u64("qcp-conflicts", 50_000),
         });
     }
 }
 
-fn verdict(outcome: &Outcome, cnf: &Cnf) -> String {
-    match outcome {
-        Outcome::Sat(m) if check_model(cnf, m) => "SAT (model OK)".into(),
-        Outcome::Sat(_) => "SAT (MODEL WRONG)".into(),
-        Outcome::Unsat => "UNSAT".into(),
-        Outcome::Unknown => "gave up".into(),
-    }
+fn args_sections(args: &Args) -> String {
+    args.string("sections").unwrap_or_else(|| "full,ablation,ramsey,qcp".to_string())
 }
 
-fn stats_row(label: &str, outcome: &Outcome, cnf: &Cnf, stats: &Stats, secs: f64) -> Vec<String> {
-    vec![
-        label.to_string(),
-        verdict(outcome, cnf),
-        group(stats.conflicts as u128),
-        group(stats.decisions as u128),
-        group(stats.propagations as u128),
-        group(stats.restarts as u128),
-        group(stats.deleted as u128),
-        format!("{secs:.2}"),
-    ]
-}
-
-const STATS_HEADERS: [&str; 8] = [
+const STATS_HEADERS: [&str; 9] = [
     "run",
     "result",
     "conflicts",
     "decisions",
     "propagations",
     "restarts",
-    "deleted",
+    "reductions",
+    "removed learnts",
     "time (s)",
 ];
 
-fn full_solver(seeds: u64) {
-    heading("The full CDCL solver on Schur S(4), n = 45");
-    let cnf = schur(45, 4);
-    let mut rows = Vec::new();
-    for seed in 0..seeds {
-        let opts = cdcl::Options {
-            seed,
-            ..cdcl::Options::default()
-        };
-        let ((outcome, stats), secs) = timed(|| cdcl::solve_limited(&cnf, &opts, None, &Limits::default()));
-        rows.push(stats_row(&format!("seed {seed}"), &outcome, &cnf, &stats, secs));
+fn stats_row(label: &str, run: &Run) -> Vec<String> {
+    let s = &run.stats;
+    vec![
+        label.to_string(),
+        run.outcome.label().to_string(),
+        group(s.conflicts as u128),
+        group(s.decisions as u128),
+        group(s.propagations as u128),
+        group(s.restarts as u128),
+        group(s.reduce_dbs as u128),
+        group(s.removed_learnts as u128),
+        secs(run.secs),
+    ]
+}
+
+/// Default options with VSIDS started from tiny random activities drawn with `seed`.
+fn seeded(seed: u64) -> SolverOptions {
+    SolverOptions {
+        rnd_init_act: true,
+        random_seed: 91_648_253.0 + seed as f64,
+        ..SolverOptions::default()
     }
-    if let Some(row) = oxisat_row(&cnf) {
-        rows.push(row);
+}
+
+fn full_solver(seeds: u64) {
+    heading("The default oxisat solver (MiniSat 2.2) on Schur S(4), n = 45");
+    let cnf = schur::schur(45, 4);
+    let mut rows = vec![stats_row("default", &run_default(&cnf, SolverOptions::default(), Budget::UNLIMITED))];
+    for seed in 1..seeds {
+        let run = run_default(&cnf, seeded(seed), Budget::UNLIMITED);
+        rows.push(stats_row(&format!("random initial activities, seed {seed}"), &run));
+    }
+    for r in &rows {
+        assert_eq!(r[1], "UNSAT");
     }
     print_table(&STATS_HEADERS, &rows);
-    println!("\nSeed 0 starts from all-zero activities (deterministic); other seeds add tiny random noise.");
 }
 
-/// Run oxisat (path in the OXISAT environment variable) and read its statistics.
-fn oxisat_row(cnf: &Cnf) -> Option<Vec<String>> {
-    let path = std::env::var("OXISAT").ok()?;
-    let file = episodes::out_path("ep09-schur-4-45.cnf");
-    sat_core::write_dimacs(cnf, &file).ok()?;
-    let ((output, code), secs) = timed(|| {
-        let out = Command::new(&path).arg(&file).output().expect("cannot run oxisat");
-        (String::from_utf8_lossy(&out.stdout).into_owned(), out.status.code())
-    });
-    let stat = |name: &str| -> String {
-        output
-            .lines()
-            .find_map(|l| l.strip_prefix(&format!("c {name}:")))
-            .and_then(|v| v.split_whitespace().next()?.parse::<u128>().ok())
-            .map_or("-".into(), group)
-    };
-    let result = match code {
-        Some(10) => "SAT",
-        Some(20) => "UNSAT",
-        _ => "error",
-    };
-    Some(vec![
-        "oxisat".into(),
-        result.into(),
-        stat("conflicts"),
-        stat("decisions"),
-        stat("propagations"),
-        stat("restarts"),
-        "-".into(),
-        format!("{secs:.2}"),
-    ])
-}
+/// The ablation configurations: name and how to run it within `budget`.
+type Config = (&'static str, Box<dyn Fn(&Cnf, Budget) -> Run>);
 
-/// The ablation configurations: (name, options).
-fn configurations() -> Vec<(&'static str, cdcl::Options)> {
-    let full = cdcl::Options::default();
+fn configs() -> Vec<Config> {
+    let d = SolverOptions::default();
+    let no_restart = SolverOptions {
+        luby_restart: false,
+        restart_first: i32::MAX,
+        ..d
+    };
+    let no_delete = SolverOptions {
+        learntsize_factor: 1e12,
+        ..d
+    };
     vec![
-        ("full", full),
-        ("no-restart", cdcl::Options { restarts: false, ..full }),
-        ("no-delete", cdcl::Options { deletion: false, ..full }),
-        ("no-minimize", cdcl::Options { minimize: false, ..full }),
-        ("no-phase", cdcl::Options { phase_saving: false, ..full }),
-        ("no-vsids (static order)", cdcl::Options { vsids: false, ..full }),
         (
-            "no-vsids, no-phase",
-            cdcl::Options {
-                vsids: false,
-                phase_saving: false,
-                ..full
-            },
+            "default (VSIDS, phase saving, Luby, activity reduction, deep minimisation)",
+            Box::new(move |c, b| run_default(c, d, b)),
+        ),
+        ("no restarts", Box::new(move |c, b| run_default(c, no_restart, b))),
+        (
+            "geometric restarts",
+            Box::new(move |c, b| run_default(c, SolverOptions { luby_restart: false, ..d }, b)),
+        ),
+        ("no learnt-clause deletion", Box::new(move |c, b| run_default(c, no_delete, b))),
+        (
+            "no minimisation (ccmin-mode 0)",
+            Box::new(move |c, b| run_default(c, SolverOptions { ccmin_mode: 0, ..d }, b)),
         ),
         (
-            "vsids only",
-            cdcl::Options {
-                phase_saving: false,
-                restarts: false,
-                deletion: false,
-                minimize: false,
-                ..full
-            },
+            "no phase saving",
+            Box::new(move |c, b| run_default(c, SolverOptions { phase_saving: 0, ..d }, b)),
         ),
         (
-            "static basic (all off)",
-            cdcl::Options {
-                vsids: false,
-                phase_saving: false,
-                restarts: false,
-                deletion: false,
-                minimize: false,
-                ..full
-            },
+            "static order",
+            Box::new(move |c, b| run_with::<StaticOrder, Luby, ActivityReduction>(c, d, b)),
+        ),
+        (
+            "static order, no phase saving",
+            Box::new(move |c, b| run_with::<StaticOrder, Luby, ActivityReduction>(c, SolverOptions { phase_saving: 0, ..d }, b)),
+        ),
+        (
+            "VMTF instead of VSIDS",
+            Box::new(move |c, b| run_with::<Vmtf, Luby, ActivityReduction>(c, d, b)),
+        ),
+        (
+            "Glucose restarts",
+            Box::new(move |c, b| run_with::<Vsids, Glucose, ActivityReduction>(c, d, b)),
+        ),
+        ("LBD reduction", Box::new(move |c, b| run_with::<Vsids, Luby, LbdReduction>(c, d, b))),
+        (
+            "VMTF + Glucose + LBD",
+            Box::new(move |c, b| run_with::<Vmtf, Glucose, LbdReduction>(c, d, b)),
+        ),
+        (
+            "VSIDS only (no restarts, no deletion, no minimisation, no phase saving)",
+            Box::new(move |c, b| {
+                run_default(
+                    c,
+                    SolverOptions {
+                        ccmin_mode: 0,
+                        phase_saving: 0,
+                        ..SolverOptions {
+                            learntsize_factor: 1e12,
+                            ..no_restart
+                        }
+                    },
+                    b,
+                )
+            }),
         ),
     ]
 }
 
-fn ablation(limit: f64, only: Option<&[String]>) {
-    heading(&format!("Ablation on Schur S(4), n = 45 ({limit} s limit per run)"));
-    let cnf = schur(45, 4);
+fn ablation(seconds: f64) {
+    heading(&format!("Ablation on Schur S(4), n = 45 ({seconds} s limit per run)"));
+    let cnf = schur::schur(45, 4);
     let mut rows = Vec::new();
-    for (name, opts) in configurations() {
-        if only.is_some_and(|names| !names.iter().any(|n| n == name)) {
-            continue;
-        }
-        let ((outcome, stats), secs) = timed(|| cdcl::solve_limited(&cnf, &opts, None, &Limits::seconds(limit)));
-        rows.push(stats_row(name, &outcome, &cnf, &stats, secs));
+    for (name, run) in configs() {
+        let r = run(&cnf, Budget::seconds(seconds));
+        assert!(!r.outcome.is_sat(), "{name}: schur-4-45 is UNSAT");
+        rows.push(stats_row(name, &r));
     }
     print_table(&STATS_HEADERS, &rows);
-    println!("\nEach row switches techniques off from the full solver. \"gave up\" rows show the work done");
-    println!("within the limit; raise it with --limit (the prototype needed up to about 550 s).");
+    println!("\nEach row changes one option or component of the default solver. \"aborted\" rows show the work");
+    println!("done within the limit; raise it with --seconds.");
 }
 
-fn ramsey_static_versus_vsids() {
-    heading("ramsey-4-4-17: VSIDS versus the static order (20 s limit)");
-    let cnf = ramsey(17, 4);
-    let full = cdcl::Options::default();
-    let configs = [
-        ("full (VSIDS + phase saving)", full),
-        ("static order", cdcl::Options { vsids: false, ..full }),
+fn ramsey_static_versus_vsids(conflicts: u64) {
+    heading(&format!(
+        "ramsey-4-4-17: VSIDS versus the self-made static order ({} conflicts limit)",
+        group(conflicts as u128)
+    ));
+    let cnf = ramsey::ramsey(17, 4);
+    let d = SolverOptions::default();
+    let p0 = SolverOptions { phase_saving: 0, ..d };
+    let budget = Budget::conflicts(conflicts);
+    let runs: Vec<(&str, Run)> = vec![
+        ("VSIDS + phase saving (default)", run_default(&cnf, d, budget)),
+        ("VSIDS, no phase saving", run_default(&cnf, p0, budget)),
+        (
+            "static order + phase saving",
+            run_with::<StaticOrder, Luby, ActivityReduction>(&cnf, d, budget),
+        ),
         (
             "static order, no phase saving",
-            cdcl::Options {
-                vsids: false,
-                phase_saving: false,
-                ..full
-            },
+            run_with::<StaticOrder, Luby, ActivityReduction>(&cnf, p0, budget),
+        ),
+        (
+            "static order + phase saving, Glucose restarts",
+            run_with::<StaticOrder, Glucose, ActivityReduction>(&cnf, d, budget),
         ),
     ];
     let mut rows = Vec::new();
-    for (name, opts) in configs {
-        let ((outcome, stats), secs) = timed(|| cdcl::solve_limited(&cnf, &opts, None, &Limits::seconds(20.0)));
-        rows.push(stats_row(name, &outcome, &cnf, &stats, secs));
+    for (name, run) in &runs {
+        if let Outcome::Sat(m) = &run.outcome {
+            assert!(
+                ramsey::monochromatic_clique(17, 4, m).is_none(),
+                "{name}: the colouring has a monochromatic K4"
+            );
+        }
+        assert_ne!(run.outcome, Outcome::Unsat, "{name}: ramsey-4-4-17 is SAT");
+        rows.push(stats_row(name, run));
     }
     print_table(&STATS_HEADERS, &rows);
-    println!("\nWith phase saving, the static order does not finish within the limit. Without phase");
-    println!("saving it finishes, but needs hundreds of times more conflicts than VSIDS. On Schur the");
-    println!("static order is fast because the variable numbering follows the numbers 1..n; nothing");
-    println!("guarantees such luck, while VSIDS finds the structure by itself.");
+    println!("\nEvery SAT answer was checked on the colouring itself (no monochromatic K4 among 2,380 vertex sets).");
 }
+
+/// A change to the solver options.
+type Adjust = fn(SolverOptions) -> SolverOptions;
 
 struct Qcp {
     order: usize,
@@ -238,37 +248,33 @@ fn quantile(sorted: &[Option<u64>], q: f64) -> String {
 
 fn heavy_tails(qcp: &Qcp) {
     heading(&format!(
-        "Quasigroup completion: order {}, {:.0}% holes, {} instances × {} solver seeds, {} conflicts per run",
+        "Quasigroup completion: order {}, {:.0}% holes, {} instances × {} seeds, {} conflicts per run",
         qcp.order,
         qcp.holes * 100.0,
         qcp.instances,
         qcp.seeds,
         group(qcp.conflicts as u128)
     ));
-    let limits = Limits {
-        max_conflicts: qcp.conflicts,
-        ..Limits::default()
+    let no_restart = |o: SolverOptions| SolverOptions {
+        luby_restart: false,
+        restart_first: i32::MAX,
+        ..o
     };
-    let full = cdcl::Options::default();
-    let configs = [("restarts on", full), ("restarts off", cdcl::Options { restarts: false, ..full })];
+    let configs: [(&str, Adjust); 2] = [("restarts on", |o| o), ("restarts off", no_restart)];
     let mut summary = Vec::new();
     let mut histograms = Vec::new();
-    for (name, opts) in configs {
+    for (name, adjust) in configs {
         let mut runs: Vec<Option<u64>> = Vec::new();
         let mut secs_total = 0.0;
         for instance in 1..=qcp.instances {
             let cnf = latin_square::qcp_cnf(qcp.order, qcp.holes, instance);
             for seed in 1..=qcp.seeds {
-                let opts = cdcl::Options { seed, ..opts };
-                let ((outcome, stats), secs) = timed(|| cdcl::solve_limited(&cnf, &opts, None, &limits));
-                secs_total += secs;
-                match outcome {
-                    Outcome::Sat(m) => {
-                        assert!(check_model(&cnf, &m), "wrong model");
-                        runs.push(Some(stats.conflicts));
-                    }
+                let run = run_default(&cnf, adjust(seeded(seed)), Budget::conflicts(qcp.conflicts));
+                secs_total += run.secs;
+                match run.outcome {
+                    Outcome::Sat(_) => runs.push(Some(run.stats.conflicts)),
                     Outcome::Unsat => panic!("QCP instances are satisfiable by construction"),
-                    Outcome::Unknown => runs.push(None),
+                    Outcome::Aborted => runs.push(None),
                 }
             }
         }
@@ -304,7 +310,8 @@ fn heavy_tails(qcp: &Qcp) {
         ],
         &summary,
     );
-    println!("\nConflicts per run, in buckets of powers of 4 (\"> limit\" = unfinished):\n");
+    println!("\nSeeds give VSIDS tiny random initial activities (rnd_init_act). Conflicts per run, in buckets of");
+    println!("powers of 4 (\"> limit\" = unfinished):\n");
     let buckets: Vec<String> = histograms[0].1.iter().map(|(label, _)| label.clone()).collect();
     let mut headers = vec!["conflicts"];
     headers.extend(histograms.iter().map(|(name, _)| *name));

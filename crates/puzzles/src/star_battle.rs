@@ -2,17 +2,17 @@
 //! every row, every column and every region holds exactly `k` stars, and no two
 //! stars touch, not even diagonally.
 //!
-//! Variable numbering: `star(r, c) = r * n + c + 1`. The cardinality
-//! constraints allocate auxiliary variables after these.
+//! Variable numbering: `star(r, c) = r * n + c` (0-based; DIMACS adds 1). The
+//! cardinality constraints allocate auxiliary variables after these.
 //!
 //! Clauses:
 //! * exactly `k` stars in each row, column and region (sequential counter,
-//!   [`CnfBuilder::exactly_k`]);
+//!   [`encode::exactly_k`]);
 //! * no touching: `¬star(a) ∨ ¬star(b)` for every pair of neighbouring cells
 //!   (horizontal, vertical and diagonal).
 
-use crate::cnf_util::{self, CnfBuilder, SplitMix64};
-use sat_core::Cnf;
+use encode::{CnfExt, SplitMix64, cnf_with_vars, exactly_k};
+use oxisat::{Cnf, Lit, Var};
 
 /// A Star Battle puzzle: `regions[r * size + c]` is the region number `0..size`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,9 +84,19 @@ pub fn to_text(inst: &StarBattle) -> String {
     out
 }
 
-/// DIMACS variable for "a star on (r, c)".
-pub fn var(n: usize, r: usize, c: usize) -> i32 {
-    (r * n + c + 1) as i32
+/// The literal "a star on (r, c)".
+pub fn var(n: usize, r: usize, c: usize) -> Lit {
+    cell_lit(r * n + c)
+}
+
+/// The literal "a star on grid square `i`" (`i = r * n + c`).
+fn cell_lit(i: usize) -> Lit {
+    Var(i as u32).pos_lit()
+}
+
+/// The `n²` star variables (the decision variables).
+pub fn star_vars(inst: &StarBattle) -> Vec<Var> {
+    encode::first_vars(inst.size * inst.size)
 }
 
 /// Pairs of touching cells `(a, b)` with `a < b`, as grid indices.
@@ -105,14 +115,14 @@ fn touching_pairs(n: usize) -> Vec<(usize, usize)> {
     pairs
 }
 
-/// The cells of each row, column and region, as variable lists.
-fn groups(inst: &StarBattle) -> Vec<Vec<i32>> {
+/// The cells of each row, column and region, as literal lists.
+fn groups(inst: &StarBattle) -> Vec<Vec<Lit>> {
     let n = inst.size;
-    let mut groups: Vec<Vec<i32>> = Vec::with_capacity(3 * n);
+    let mut groups: Vec<Vec<Lit>> = Vec::with_capacity(3 * n);
     for i in 0..n {
         groups.push((0..n).map(|c| var(n, i, c)).collect());
         groups.push((0..n).map(|r| var(n, r, i)).collect());
-        groups.push((0..n * n).filter(|&j| inst.regions[j] == i).map(|j| j as i32 + 1).collect());
+        groups.push((0..n * n).filter(|&j| inst.regions[j] == i).map(cell_lit).collect());
     }
     groups
 }
@@ -120,14 +130,14 @@ fn groups(inst: &StarBattle) -> Vec<Vec<i32>> {
 /// Encode the puzzle.
 pub fn encode(inst: &StarBattle) -> Cnf {
     let n = inst.size;
-    let mut b = CnfBuilder::with_vars(n * n);
+    let mut cnf = cnf_with_vars(n * n);
     for group in groups(inst) {
-        b.exactly_k(&group, inst.stars);
+        exactly_k(&mut cnf, &group, inst.stars);
     }
     for (a, z) in touching_pairs(n) {
-        b.add_clause(vec![-(a as i32 + 1), -(z as i32 + 1)]);
+        cnf.add_clause([!cell_lit(a), !cell_lit(z)]);
     }
-    b.build()
+    cnf
 }
 
 /// Read the stars from a model.
@@ -195,14 +205,14 @@ pub fn render_instance(inst: &StarBattle) -> String {
     )
 }
 
-/// Solve with the series' SAT solver.
+/// Solve with oxisat.
 pub fn solve(inst: &StarBattle) -> Option<Stars> {
-    solvers::solve(&encode(inst)).map(|m| decode(inst, &m))
+    encode::solve(&encode(inst)).map(|m| decode(inst, &m))
 }
 
 /// Up to `limit` solutions, distinct on the star variables.
 pub fn solutions(inst: &StarBattle, limit: usize) -> Vec<Stars> {
-    let models = cnf_util::enumerate_models(&encode(inst), &cnf_util::first_vars(inst.size * inst.size), limit);
+    let models = encode::enumerate_models(&encode(inst), &star_vars(inst), limit);
     models.iter().map(|m| decode(inst, m)).collect()
 }
 
@@ -416,6 +426,10 @@ fn renumber_by_first_appearance(regions: &[usize]) -> Vec<usize> {
 /// star placement, grow regions around the stars, then reshape region borders
 /// until the planted placement is the only solution ([`make_unique`]).
 /// Returns the puzzle and the attempt number, or `None` after `max_tries`.
+///
+/// The result is deterministic for a given seed and solver, but which region
+/// border gets moved depends on the second solution the solver finds, so a
+/// different solver (or solver version) can give a different map.
 pub fn generate(size: usize, stars: usize, seed: u64, max_tries: usize) -> Option<(StarBattle, usize)> {
     let mut rng = SplitMix64::new(seed);
     for attempt in 1..=max_tries {
@@ -449,6 +463,11 @@ mod tests {
     use super::*;
 
     /// (name, size, stars, seed) used to create the bundled files.
+    ///
+    /// [`make_unique`] reshapes the regions around whichever second solution
+    /// the solver returns, so the generated maps depend on the solver. The
+    /// bundled files were made with an earlier solver; with oxisat the same
+    /// recipes give different (still unique) maps.
     const RECIPES: [(&str, usize, usize, u64); 3] = [("6x6-1star-01", 6, 1, 61), ("8x8-1star-01", 8, 1, 81), ("10x10-2star-01", 10, 2, 102)];
 
     #[test]
@@ -489,20 +508,22 @@ mod tests {
     fn bundled_instances_are_unique_and_verify() {
         for (name, inst) in instances() {
             let cnf = encode(&inst);
-            let model = solvers::solve(&cnf).expect("satisfiable");
-            assert!(sat_core::check_model(&cnf, &model), "{name}");
+            let model = encode::solve(&cnf).expect("satisfiable");
+            assert!(oxisat::check_model(&cnf, &model).is_ok(), "{name}");
             verify(&inst, &decode(&inst, &model)).unwrap();
             assert_eq!(count_solutions(&inst, 2), 1, "{name} must be unique");
         }
     }
 
     #[test]
-    #[ignore = "regenerates every bundled file; run with --release -- --ignored"]
-    fn bundled_files_match_their_recipes() {
-        let all = instances();
+    fn recipes_generate_unique_puzzles() {
         for (name, n, k, seed) in RECIPES {
             let (generated, _) = generate(n, k, seed, 1000).expect("generated");
-            assert_eq!(&generated, &all.iter().find(|(m, _)| *m == name).unwrap().1, "{name}");
+            assert_eq!(parse(&to_text(&generated)).unwrap(), generated, "{name}");
+            let sols = solutions(&generated, 2);
+            assert_eq!(sols.len(), 1, "{name} must be unique");
+            verify(&generated, &sols[0]).unwrap();
+            assert_eq!(generate(n, k, seed, 1000).unwrap().0, generated, "{name}: deterministic");
         }
     }
 }

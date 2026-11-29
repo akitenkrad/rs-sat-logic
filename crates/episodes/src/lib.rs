@@ -1,7 +1,12 @@
 //! Shared helpers for the episode binaries (`src/bin/epNN.rs`): output paths,
-//! timing, Markdown tables, and the knights-and-knaves puzzles of episodes 1–2.
+//! timing, Markdown tables, the knights-and-knaves puzzles of episodes 1–2,
+//! running oxisat under a conflict or time limit ([`limits`]), and the
+//! self-made decision heuristic of episode 9 ([`static_order`]).
 
+pub mod core;
 pub mod knights;
+pub mod limits;
+pub mod static_order;
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -25,6 +30,11 @@ pub fn timed<T>(f: impl FnOnce() -> T) -> (T, f64) {
     (value, start.elapsed().as_secs_f64())
 }
 
+/// Print pre-formatted text (a board, a tree) as a Markdown code block.
+pub fn code_block(text: &str) {
+    println!("```\n{}\n```", text.trim_end());
+}
+
 /// Print a section heading.
 pub fn heading(title: &str) {
     println!("\n## {title}\n");
@@ -42,7 +52,7 @@ pub fn print_table(headers: &[&str], rows: &[Vec<String>]) {
         })
         .collect();
     let numeric: Vec<bool> = (0..headers.len())
-        .map(|i| !rows.is_empty() && rows.iter().all(|r| looks_numeric(&r[i])))
+        .map(|i| rows.iter().any(|r| looks_numeric(&r[i])) && rows.iter().all(|r| looks_numeric(&r[i]) || r[i] == "-" || r[i].starts_with("> ")))
         .collect();
     let line = |cells: Vec<String>| {
         let padded: Vec<String> = cells
@@ -70,6 +80,21 @@ pub fn print_table(headers: &[&str], rows: &[Vec<String>]) {
     for r in rows {
         line(r.clone());
     }
+}
+
+/// Conflicts, decisions and propagations of an oxisat run, grouped for a table.
+pub fn stats_cells(s: &oxisat::Stats) -> Vec<String> {
+    vec![group(s.conflicts as u128), group(s.decisions as u128), group(s.propagations as u128)]
+}
+
+/// Seconds with three decimals.
+pub fn secs(t: f64) -> String {
+    format!("{t:.3}")
+}
+
+/// The path of a file under the workspace's `data/` directory.
+pub fn data_path(rel: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data").join(rel)
 }
 
 fn looks_numeric(s: &str) -> bool {

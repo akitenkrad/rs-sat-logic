@@ -1,231 +1,245 @@
-//! Episode 10: proofs we can check. DRAT proofs from the CDCL solver, the
-//! forward RUP checker of the `proof` crate, the role of deletions, and
-//! tampered proofs that must be rejected. Together with the model for
-//! n = 44 this completes the computer proof of S(4) = 44.
+//! Episode 10: certificates. oxisat proves Schur 4 colours, n = 45, UNSAT and
+//! hands every step of its proof to a `ProofSink`; a self-made sink
+//! (`proof::MemoryProof`) keeps them in memory. The proof is checked by the
+//! self-made forward RUP checker and, if `DRAT_TRIM` names the drat-trim
+//! binary, by drat-trim. Tampered proofs must be rejected.
 //!
-//! usage: ep10 [--full]
-//!   --full   also check the schur-4-45 proof with deletions ignored (about 6 minutes)
-//! Set DRAT_TRIM=/path/to/drat-trim to check every proof with drat-trim as well.
-//! Proof files are written to out/.
+//! usage: DRAT_TRIM=/path/to/drat-trim ep10 [--ignore-deletions-seconds S]
+//!   --ignore-deletions-seconds  limit for checking the n = 45 proof with
+//!                               deletions ignored (default 60)
 
-use episodes::{group, heading, out_path, print_table, timed};
-use proof::{Verdict, check_report};
-use sat_core::{Cnf, check_model, write_dimacs};
-use solvers::instances::{pigeonhole, schur, vdw};
-use solvers::{Drat, Stats, cdcl};
-use std::fs::File;
-use std::io::BufWriter;
-use std::path::Path;
+use encode::ramsey::pigeonhole;
+use encode::{schur, vdw, write_dimacs};
+use episodes::limits::{Args, finish, run_with_timeout};
+use episodes::{group, heading, out_path, print_table, secs, stats_cells, timed};
+use oxisat::{Cnf, Lit, SolveResult, Solver};
+use proof::{MemoryProof, Report, Step, Verdict, check, check_steps, steps_to_binary};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
-    let full = std::env::args().any(|a| a == "--full");
-    let drat_trim = std::env::var("DRAT_TRIM").ok();
-    println!("# Episode 10: DRAT proofs and a RUP checker");
-    let s445 = proofs(drat_trim.as_deref());
-    deletions(full, &s445);
-    tampering(&s445, drat_trim.as_deref());
-    conclusion(&s445);
-}
-
-/// A solved UNSAT instance with its proof files.
-struct Proved {
-    name: &'static str,
-    cnf: Cnf,
-    binary: Vec<u8>,
-}
-
-fn verdict_text(v: &Verdict) -> String {
-    match v {
-        Verdict::Verified => "VERIFIED".into(),
-        Verdict::NotVerified { step, reason } => format!("NOT VERIFIED (step {step}: {reason})"),
+    let args = Args::parse();
+    println!("# Episode 10: DRAT proofs and the RUP checker");
+    let drat_trim = std::env::var("DRAT_TRIM").ok().map(PathBuf::from).filter(|p| p.exists());
+    match &drat_trim {
+        Some(_) => println!("\ndrat-trim: found (DRAT_TRIM)"),
+        None => println!("\ndrat-trim: DRAT_TRIM is not set or does not exist; drat-trim checks are skipped"),
     }
-}
 
-/// Solve with the full CDCL solver, writing a DRAT proof to `path`.
-fn solve_with_proof(cnf: &Cnf, path: &Path, binary: bool) -> (Option<Vec<bool>>, Stats, f64) {
-    let mut file = BufWriter::with_capacity(1 << 20, File::create(path).expect("cannot create the proof file"));
-    let mut drat = Drat::new(&mut file, binary);
-    let ((model, stats), secs) = timed(|| cdcl::solve(cnf, &cdcl::Options::default(), Some(&mut drat)));
-    drat.finish().expect("cannot write the proof");
-    (model, stats, secs)
-}
-
-/// drat-trim's verdict and wall time, or `None` when DRAT_TRIM is not set.
-fn run_drat_trim(drat_trim: Option<&str>, cnf_path: &Path, proof_path: &Path) -> Option<(String, f64)> {
-    let tool = drat_trim?;
-    let (output, secs) = timed(|| Command::new(tool).arg(cnf_path).arg(proof_path).output().expect("cannot run drat-trim"));
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let verdict = stdout
-        .split(['\r', '\n']) // drat-trim starts its lines with a carriage return
-        .find_map(|l| l.strip_prefix("s "))
-        .unwrap_or("no verdict")
-        .to_string();
-    Some((verdict, secs))
-}
-
-fn file_size(path: &Path) -> u64 {
-    std::fs::metadata(path).map_or(0, |m| m.len())
-}
-
-fn proofs(drat_trim: Option<&str>) -> Proved {
-    heading("DRAT proofs of UNSAT instances, checked by the RUP checker");
-    let cases: Vec<(&'static str, Cnf)> = vec![
-        ("schur-3-14", schur(14, 3)),
-        ("vdw-2-4-35", vdw(35, 4)),
+    let instances: Vec<(&str, Cnf)> = vec![
+        ("schur-3-14", schur::schur(14, 3)),
+        ("vdw-2-4-35", vdw::vdw(35, 4)),
         ("php-9-8", pigeonhole(9, 8)),
-        ("schur-4-45", schur(45, 4)),
+        ("schur-4-45", schur::schur(45, 4)),
     ];
+    heading("Solve, collect the proof in memory, check it twice");
     let mut rows = Vec::new();
-    let mut last = None;
-    for (name, cnf) in cases {
-        let cnf_path = out_path(&format!("ep10-{name}.cnf"));
-        write_dimacs(&cnf, &cnf_path).expect("cannot write the CNF");
-        let text_path = out_path(&format!("ep10-{name}.drat"));
-        let bin_path = out_path(&format!("ep10-{name}.bdrat"));
-        let (model, _, _) = solve_with_proof(&cnf, &text_path, false);
-        assert!(model.is_none(), "{name} must be UNSAT");
-        let (_, stats, solve_secs) = solve_with_proof(&cnf, &bin_path, true);
-        let binary = std::fs::read(&bin_path).expect("cannot read the proof back");
-        let (report, check_secs) = timed(|| check_report(&cnf, &binary, false));
-        let trim = run_drat_trim(drat_trim, &cnf_path, &bin_path);
-        rows.push(vec![
-            name.to_string(),
-            group(stats.conflicts as u128),
-            group(stats.learnt as u128),
-            group(stats.deleted as u128),
-            group(file_size(&text_path) as u128),
-            group(file_size(&bin_path) as u128),
-            format!("{solve_secs:.2}"),
-            verdict_text(&report.verdict),
-            format!("{check_secs:.2}"),
-            trim.map_or("(DRAT_TRIM not set)".into(), |(v, s)| format!("{v} ({s:.1} s)")),
+    let mut big = None;
+    for (name, cnf) in &instances {
+        let (steps, stats, solve_secs) = prove(cnf);
+        let lemmas = steps.iter().filter(|s| !s.deletion).count();
+        let binary = steps_to_binary(&steps);
+        let (report, check_secs) = timed(|| check_steps(cnf, &steps, false));
+        assert_eq!(report.verdict, Verdict::Verified, "{name}");
+        let (cnf_path, proof_path) = (out_path(&format!("ep10-{name}.cnf")), out_path(&format!("ep10-{name}.bdrat")));
+        write_dimacs(cnf, &cnf_path).expect("cannot write CNF");
+        std::fs::write(&proof_path, &binary).expect("cannot write proof");
+        let trim = drat_trim.as_deref().map(|exe| run_drat_trim(exe, &cnf_path, &proof_path));
+        if let Some((ok, _)) = trim {
+            assert!(ok, "drat-trim rejected {name}");
+        }
+        let mut row = vec![name.to_string()];
+        row.extend(stats_cells(&stats));
+        row.extend([
+            secs(solve_secs),
+            group(lemmas as u128),
+            group((steps.len() - lemmas) as u128),
+            format!("{:.1}", binary.len() as f64 / 1e6),
+            verdict_label(&report.verdict),
+            secs(check_secs),
         ]);
-        last = Some(Proved { name, cnf, binary });
+        row.extend(match trim {
+            Some((ok, t)) => [if ok { "VERIFIED".to_string() } else { "NOT VERIFIED".into() }, secs(t)],
+            None => ["skipped".to_string(), "-".into()],
+        });
+        rows.push(row);
+        if *name == "schur-4-45" {
+            big = Some((cnf.clone(), steps, report, cnf_path, proof_path));
+        }
     }
     print_table(
         &[
             "instance",
             "conflicts",
+            "decisions",
+            "propagations",
+            "solve (s)",
             "lemmas",
             "deletions",
-            "text (bytes)",
-            "binary (bytes)",
-            "solve (s)",
+            "binary DRAT (MB)",
             "RUP checker",
             "check (s)",
             "drat-trim",
+            "drat-trim (s)",
         ],
         &rows,
     );
-    println!("\nThe lemma count includes the final empty clause. Files: out/ep10-*.{{cnf,drat,bdrat}}.");
-    last.expect("schur-4-45 is the last case")
-}
+    println!("\nThe solve time includes collecting the proof; the files are out/ep10-<instance>.cnf and .bdrat.");
 
-fn deletions(full: bool, s445: &Proved) {
-    heading("Why the proof records deletions: checking with deletions ignored");
-    let mut cases: Vec<(&str, Cnf, Vec<u8>)> = Vec::new();
-    for (name, cnf) in [("vdw-2-4-35", vdw(35, 4)), ("php-9-8", pigeonhole(9, 8))] {
-        let binary = std::fs::read(out_path(&format!("ep10-{name}.bdrat"))).expect("written above");
-        cases.push((name, cnf, binary));
-    }
-    if full {
-        cases.push((s445.name, s445.cnf.clone(), s445.binary.clone()));
-    }
+    let (cnf, steps, report, cnf_path, proof_path) = big.expect("schur-4-45 was run");
+    heading("The RUP checker on schur-4-45");
+    print_report(&report);
+
+    heading("Tampered proofs of schur-4-45");
     let mut rows = Vec::new();
-    for (name, cnf, binary) in &cases {
-        for ignore in [false, true] {
-            let (report, secs) = timed(|| check_report(cnf, binary, ignore));
-            rows.push(vec![
-                name.to_string(),
-                if ignore { "ignored".into() } else { "applied".into() },
-                group(report.deletions_applied as u128),
-                group(report.propagations as u128),
-                verdict_text(&report.verdict),
-                format!("{secs:.2}"),
-            ]);
+    let first = steps.iter().position(|s| !s.deletion).expect("the proof has lemmas");
+    // 1. A lemma rewritten into a false clause: the colour of 1 is fixed (x1), so ¬x1 is not RUP.
+    let mut rewritten = steps.clone();
+    rewritten[first].lits = vec![Lit::from_dimacs(-1).unwrap()];
+    rows.push(tamper_row(
+        &format!("first lemma (step {}) rewritten to ¬x1", first + 1),
+        &cnf,
+        &steps_to_binary(&rewritten),
+        &drat_trim,
+        &cnf_path,
+        "rewritten",
+    ));
+    // 2. One literal of a lemma in the middle of the proof dropped.
+    let middle = (steps.len() / 2..steps.len())
+        .find(|&i| !steps[i].deletion && steps[i].lits.len() >= 3)
+        .expect("a long lemma");
+    let mut shortened = steps.clone();
+    let dropped = shortened[middle].lits.pop().unwrap();
+    rows.push(tamper_row(
+        &format!("literal {} dropped from lemma at step {}", dropped.to_dimacs(), middle + 1),
+        &cnf,
+        &steps_to_binary(&shortened),
+        &drat_trim,
+        &cnf_path,
+        "shortened",
+    ));
+    // 3. The binary file cut in the middle of a record.
+    let binary = std::fs::read(&proof_path).expect("cannot read proof");
+    let mut cut = binary.len() / 2;
+    while binary[cut - 1] == 0 {
+        cut += 1; // the byte before the cut must not end a record
+    }
+    rows.push(tamper_row(
+        &format!("binary cut at byte {} of {}", group(cut as u128), group(binary.len() as u128)),
+        &cnf,
+        &binary[..cut],
+        &drat_trim,
+        &cnf_path,
+        "cut",
+    ));
+    // 4. The last step (the empty clause) removed.
+    let without_empty = steps_to_binary(&steps[..steps.len() - 1]);
+    rows.push(tamper_row(
+        "final empty clause removed",
+        &cnf,
+        &without_empty,
+        &drat_trim,
+        &cnf_path,
+        "noempty",
+    ));
+    print_table(&["tampering", "RUP checker", "reason", "drat-trim"], &rows);
+    println!("\nThe forward checker checks every lemma in order; drat-trim checks backwards and only the lemmas");
+    println!("needed for the empty clause, so a damaged lemma that is never used can pass drat-trim. Without");
+    println!("the final empty clause both still accept: the lemmas before it already make unit propagation fail");
+    println!("at the top level, which proves UNSAT just as well.");
+
+    let seconds = args.f64("ignore-deletions-seconds", 60.0);
+    heading(&format!("Ignoring deletions (limit {seconds} s)"));
+    let applied = report.deletions_applied;
+    let result = run_with_timeout(seconds, move || check_steps(&cnf, &steps, true));
+    match result {
+        Some((r, t)) => {
+            assert_eq!(r.verdict, Verdict::Verified);
+            println!(
+                "VERIFIED in {} s with all {} deletions ignored; {} propagations.",
+                secs(t),
+                group(applied as u128),
+                group(r.propagations as u128)
+            );
         }
+        None => println!(
+            "not finished within {seconds} s with the {} deletions ignored (aborted).",
+            group(applied as u128)
+        ),
     }
-    print_table(&["instance", "deletions", "applied", "propagations", "verdict", "time (s)"], &rows);
-    if !full {
-        println!("\nRun with --full to include schur-4-45 (the prototype needed 379 s with deletions ignored).");
+    finish();
+}
+
+/// Solve an UNSAT instance with a `MemoryProof` attached.
+fn prove(cnf: &Cnf) -> (Vec<Step>, oxisat::Stats, f64) {
+    let ((steps, stats), t) = timed(|| {
+        let mut s = Solver::new();
+        let sink = MemoryProof::new();
+        s.set_proof(Box::new(sink.clone()));
+        encode::load(&mut s, cnf);
+        assert_eq!(s.solve(), SolveResult::Unsat, "instance must be UNSAT");
+        (sink.take(), *s.stats())
+    });
+    (steps, stats, t)
+}
+
+fn verdict_label(v: &Verdict) -> String {
+    match v {
+        Verdict::Verified => "VERIFIED".into(),
+        Verdict::NotVerified { .. } => "NOT VERIFIED".into(),
     }
 }
 
-/// Byte offsets where binary DRAT records start (plus the end). A 0 byte only
-/// ever terminates a record: literal numbers are at least 2 and the last byte
-/// of their encoding is non-zero.
-fn record_starts(binary: &[u8]) -> Vec<usize> {
-    std::iter::once(0)
-        .chain((0..binary.len()).filter(|&i| binary[i] == 0).map(|i| i + 1))
-        .collect()
-}
-
-fn tampering(s445: &Proved, drat_trim: Option<&str>) {
-    heading(&format!("Tampered proofs of {} must be rejected", s445.name));
-    let k = 4;
-    let colour_var = |i: usize, c: usize| (i - 1) * k + c; // "i has colour c"
-    let starts = record_starts(&s445.binary);
-    let records = starts.len() - 1;
-
-    // 1. A false lemma in front: "2 has colour 2" is consistent with the formula
-    //    (2 could just as well get colour 3), so it is not implied and not RUP.
-    let fake = 2 * colour_var(2, 2) as u8; // positive literal: 2·var
-    let mut false_first = vec![b'a', fake, 0];
-    false_first.extend(&s445.binary);
-    // 2. The end cut off at a record boundary: the empty clause is missing.
-    let truncated_end = s445.binary[..starts[records - 100]].to_vec();
-    // 3. Cut in the middle of a record (after its marker byte and one more byte).
-    let mid = starts[records / 2] + 2;
-    let truncated_mid = s445.binary[..mid].to_vec();
-    // 4. The first 50,000 records removed: later lemmas lose their support.
-    let no_prefix = s445.binary[starts[50_000]..].to_vec();
-
-    let cases = [
-        (format!("lemma \"2 has colour 2\" ({}) prepended", colour_var(2, 2)), false_first),
-        ("last 100 records removed".to_string(), truncated_end),
-        (format!("cut inside a record (byte {})", group(mid as u128)), truncated_mid),
-        ("first 50,000 records removed".to_string(), no_prefix),
-    ];
-    let cnf_path = out_path(&format!("ep10-{}.cnf", s445.name));
-    let mut rows = Vec::new();
-    for (i, (what, bytes)) in cases.iter().enumerate() {
-        let (report, secs) = timed(|| check_report(&s445.cnf, bytes, false));
-        let path = out_path(&format!("ep10-tampered-{}.bdrat", i + 1));
-        std::fs::write(&path, bytes).expect("cannot write the tampered proof");
-        let trim = run_drat_trim(drat_trim, &cnf_path, &path);
-        rows.push(vec![
-            what.clone(),
-            verdict_text(&report.verdict),
-            format!("{secs:.2}"),
-            trim.map_or("(DRAT_TRIM not set)".into(), |(v, s)| format!("{v} ({s:.1} s)")),
-        ]);
-    }
-    print_table(&["tampering", "RUP checker", "time (s)", "drat-trim"], &rows);
-}
-
-fn conclusion(s445: &Proved) {
-    heading("S(4) = 44");
-    let cnf44 = schur(44, 4);
-    let model = solvers::solve(&cnf44).expect("n = 44 is colourable");
-    let model_ok = check_model(&cnf44, &model);
-    let proof_ok = proof::check(&s445.cnf, &s445.binary, false) == Verdict::Verified;
-    println!("n = 44: SAT, model {}", if model_ok { "checked against every clause" } else { "WRONG" });
-    println!(
-        "n = 45: UNSAT, DRAT proof {}",
-        if proof_ok { "VERIFIED by the RUP checker" } else { "NOT VERIFIED" }
+fn print_report(r: &Report) {
+    print_table(
+        &[
+            "proof steps",
+            "lemmas checked",
+            "deletions applied",
+            "deletions ignored (top-level reasons)",
+            "propagations",
+            "verdict",
+        ],
+        &[vec![
+            group(r.steps as u128),
+            group(r.lemmas_checked as u128),
+            group(r.deletions_applied as u128),
+            group(r.deletions_ignored as u128),
+            group(r.propagations as u128),
+            verdict_label(&r.verdict),
+        ]],
     );
-    let colours: Vec<usize> = (1..=44).map(|i| (1..=4).find(|&c| model[(i - 1) * 4 + c - 1]).unwrap_or(0)).collect();
-    let monochromatic = (1..=44)
-        .flat_map(|x| (x..=44 - x).map(move |y| (x, y)))
-        .find(|&(x, y)| colours[x - 1] == colours[y - 1] && colours[y - 1] == colours[x + y - 1]);
-    println!(
-        "Independent check of the colouring (every x + y = z, x <= y): {}",
-        monochromatic.map_or("no monochromatic sum".into(), |(x, y)| format!("{x} + {y} is monochromatic!"))
-    );
-    println!("\nA colouring of 1..44 (colour classes):");
-    for c in 1..=4 {
-        let class: Vec<String> = (1..=44).filter(|&i| colours[i - 1] == c).map(|i| i.to_string()).collect();
-        println!("  colour {c}: {}", class.join(" "));
+}
+
+fn tamper_row(label: &str, cnf: &Cnf, proof: &[u8], drat_trim: &Option<PathBuf>, cnf_path: &Path, tag: &str) -> Vec<String> {
+    let verdict = check(cnf, proof, false);
+    let reason = match &verdict {
+        Verdict::Verified => "-".to_string(),
+        Verdict::NotVerified { step, reason } => format!("step {}: {}", step + 1, shorten(reason)),
+    };
+    let trim = match drat_trim {
+        Some(exe) => {
+            let path = out_path(&format!("ep10-tampered-{tag}.bdrat"));
+            std::fs::write(&path, proof).expect("cannot write proof");
+            let (ok, _) = run_drat_trim(exe, cnf_path, &path);
+            if ok { "VERIFIED".to_string() } else { "NOT VERIFIED".into() }
+        }
+        None => "skipped".into(),
+    };
+    vec![label.to_string(), verdict_label(&verdict), reason, trim]
+}
+
+fn shorten(s: &str) -> String {
+    if s.chars().count() > 60 {
+        format!("{}…", s.chars().take(60).collect::<String>())
+    } else {
+        s.to_string()
     }
+}
+
+/// Run drat-trim; whether it printed `s VERIFIED`, and the wall-clock time.
+fn run_drat_trim(exe: &Path, cnf: &Path, proof: &Path) -> (bool, f64) {
+    let (output, t) = timed(|| Command::new(exe).arg(cnf).arg(proof).output().expect("cannot run drat-trim"));
+    let text = String::from_utf8_lossy(&output.stdout);
+    (text.lines().any(|l| l.trim() == "s VERIFIED"), t)
 }

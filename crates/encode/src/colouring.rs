@@ -1,11 +1,12 @@
 //! Graph colouring, e.g. colouring the regions of a map so that neighbours differ.
 //!
-//! Variable `var(v, c, k) = v·k + c` (vertex `v` 0-based, colour `c` 1-based)
+//! The literal `var(v, c, k)` of variable `v·k + c - 1` (vertex `v` 0-based, colour `c` 1-based)
 //! means "vertex `v` has colour `c`". Each vertex gets exactly one colour, and
 //! for every edge `{u, v}` and colour `c`: `¬x(u,c) ∨ ¬x(v,c)`.
 
 use crate::cardinality::{AmoEncoding, exactly_one};
-use sat_core::Cnf;
+use crate::cnf::{CnfExt, cnf_with_vars};
+use oxisat::{Cnf, Lit, Var};
 
 /// An undirected graph with named vertices.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -82,20 +83,20 @@ impl Graph {
 }
 
 /// "Vertex `v` (0-based) has colour `c` (1-based)" with `k` colours.
-pub fn var(v: usize, c: usize, k: usize) -> i32 {
-    (v * k + c) as i32
+pub fn var(v: usize, c: usize, k: usize) -> Lit {
+    Var((v * k + c - 1) as u32).pos_lit()
 }
 
 /// CNF for "the graph is `k`-colourable".
 pub fn colouring_cnf(graph: &Graph, k: usize, encoding: AmoEncoding) -> Cnf {
-    let mut cnf = Cnf::new(graph.num_vertices() * k);
+    let mut cnf = cnf_with_vars(graph.num_vertices() * k);
     for v in 0..graph.num_vertices() {
-        let lits: Vec<i32> = (1..=k).map(|c| var(v, c, k)).collect();
+        let lits: Vec<Lit> = (1..=k).map(|c| var(v, c, k)).collect();
         exactly_one(&mut cnf, &lits, encoding);
     }
     for &(u, v) in &graph.edges {
         for c in 1..=k {
-            cnf.add_clause([-var(u, c, k), -var(v, c, k)]);
+            cnf.add_clause([!var(u, c, k), !var(v, c, k)]);
         }
     }
     cnf
@@ -104,7 +105,7 @@ pub fn colouring_cnf(graph: &Graph, k: usize, encoding: AmoEncoding) -> Cnf {
 /// Read the colour of each vertex (in `1..=k`) off a model.
 pub fn decode(model: &[bool], graph: &Graph, k: usize) -> Vec<usize> {
     (0..graph.num_vertices())
-        .map(|v| (1..=k).find(|&c| model[var(v, c, k) as usize - 1]).expect("uncoloured vertex"))
+        .map(|v| (1..=k).find(|&c| model[var(v, c, k).var().index()]).expect("uncoloured vertex"))
         .collect()
 }
 
@@ -118,7 +119,7 @@ pub fn is_proper_colouring(graph: &Graph, colours: &[usize], k: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sat_core::count_models;
+    use crate::brute::count_all_models as count_models;
 
     /// A wheel: a hub bordering an odd cycle of five needs four colours.
     const WHEEL: &str = "Hub: A B C D E\nA: B\nB: C\nC: D\nD: E\nE: A";
@@ -145,7 +146,7 @@ mod tests {
             assert_eq!(count_models(&colouring_cnf(&g, 4, encoding)).models, expected(4));
             assert_eq!(count_models(&colouring_cnf(&g, 5, encoding)).models, expected(5));
         }
-        let m = sat_core::brute_force_sat(&colouring_cnf(&g, 4, AmoEncoding::Pairwise));
+        let m = crate::brute::brute_force_sat(&colouring_cnf(&g, 4, AmoEncoding::Pairwise));
         assert!(is_proper_colouring(&g, &decode(&m.unwrap(), &g, 4), 4));
     }
 }

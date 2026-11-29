@@ -1,97 +1,0 @@
-c turning on binary mode checking
-c parsing input formula with 180 variables and 2070 clauses
-c WARNING: detected and deleted duplicate literal -1 at position 2 of proof line 46
-c WARNING: detected and deleted duplicate literal -2 at position 2 of proof line 47
-c WARNING: detected and deleted duplicate literal -3 at position 2 of proof line 48
-c WARNING: detected and deleted duplicate literal -4 at position 2 of proof line 49
-c WARNING: detected and deleted duplicate literal -5 at position 2 of proof line 222
-c WARNING: detected and deleted duplicate literal -6 at position 2 of proof line 223
-c WARNING: detected and deleted duplicate literal -7 at position 2 of proof line 224
-c WARNING: detected and deleted duplicate literal -8 at position 2 of proof line 225
-c WARNING: detected and deleted duplicate literal -9 at position 2 of proof line 390
-c WARNING: detected and deleted duplicate literal -10 at position 2 of proof line 391
-c WARNING: detected and deleted duplicate literal -11 at position 2 of proof line 392
-c WARNING: detected and deleted duplicate literal -12 at position 2 of proof line 393
-c WARNING: detected and deleted duplicate literal -13 at position 2 of proof line 550
-c WARNING: detected and deleted duplicate literal -14 at position 2 of proof line 551
-c WARNING: detected and deleted duplicate literal -15 at position 2 of proof line 552
-c WARNING: detected and deleted duplicate literal -16 at position 2 of proof line 553
-c WARNING: detected and deleted duplicate literal -17 at position 2 of proof line 702
-c WARNING: detected and deleted duplicate literal -18 at position 2 of proof line 703
-c WARNING: detected and deleted duplicate literal -19 at position 2 of proof line 704
-c WARNING: detected and deleted duplicate literal -20 at position 2 of proof line 705
-c WARNING: detected and deleted duplicate literal -21 at position 2 of proof line 846
-c WARNING: detected and deleted duplicate literal -22 at position 2 of proof line 847
-c WARNING: detected and deleted duplicate literal -23 at position 2 of proof line 848
-c WARNING: detected and deleted duplicate literal -24 at position 2 of proof line 849
-c WARNING: detected and deleted duplicate literal -25 at position 2 of proof line 982
-c WARNING: detected and deleted duplicate literal -26 at position 2 of proof line 983
-c WARNING: detected and deleted duplicate literal -27 at position 2 of proof line 984
-c WARNING: detected and deleted duplicate literal -28 at position 2 of proof line 985
-c WARNING: detected and deleted duplicate literal -29 at position 2 of proof line 1110
-c WARNING: detected and deleted duplicate literal -30 at position 2 of proof line 1111
-c WARNING: detected and deleted duplicate literal -31 at position 2 of proof line 1112
-c WARNING: detected and deleted duplicate literal -32 at position 2 of proof line 1113
-c WARNING: detected and deleted duplicate literal -33 at position 2 of proof line 1230
-c WARNING: detected and deleted duplicate literal -34 at position 2 of proof line 1231
-c WARNING: detected and deleted duplicate literal -35 at position 2 of proof line 1232
-c WARNING: detected and deleted duplicate literal -36 at position 2 of proof line 1233
-c WARNING: detected and deleted duplicate literal -37 at position 2 of proof line 1342
-c WARNING: detected and deleted duplicate literal -38 at position 2 of proof line 1343
-c WARNING: detected and deleted duplicate literal -39 at position 2 of proof line 1344
-c WARNING: detected and deleted duplicate literal -40 at position 2 of proof line 1345
-c WARNING: detected and deleted duplicate literal -41 at position 2 of proof line 1446
-c WARNING: detected and deleted duplicate literal -42 at position 2 of proof line 1447
-c WARNING: detected and deleted duplicate literal -43 at position 2 of proof line 1448
-c WARNING: detected and deleted duplicate literal -44 at position 2 of proof line 1449
-c WARNING: detected and deleted duplicate literal -45 at position 2 of proof line 1542
-c WARNING: detected and deleted duplicate literal -46 at position 2 of proof line 1543
-c WARNING: detected and deleted duplicate literal -47 at position 2 of proof line 1544
-c WARNING: detected and deleted duplicate literal -48 at position 2 of proof line 1545
-c WARNING: detected and deleted duplicate literal -49 at position 2 of proof line 1630
-c WARNING: detected and deleted duplicate literal -50 at position 2 of proof line 1631
-c WARNING: detected and deleted duplicate literal -51 at position 2 of proof line 1632
-c WARNING: detected and deleted duplicate literal -52 at position 2 of proof line 1633
-c WARNING: detected and deleted duplicate literal -53 at position 2 of proof line 1710
-c WARNING: detected and deleted duplicate literal -54 at position 2 of proof line 1711
-c WARNING: detected and deleted duplicate literal -55 at position 2 of proof line 1712
-c WARNING: detected and deleted duplicate literal -56 at position 2 of proof line 1713
-c WARNING: detected and deleted duplicate literal -57 at position 2 of proof line 1782
-c WARNING: detected and deleted duplicate literal -58 at position 2 of proof line 1783
-c WARNING: detected and deleted duplicate literal -59 at position 2 of proof line 1784
-c WARNING: detected and deleted duplicate literal -60 at position 2 of proof line 1785
-c WARNING: detected and deleted duplicate literal -61 at position 2 of proof line 1846
-c WARNING: detected and deleted duplicate literal -62 at position 2 of proof line 1847
-c WARNING: detected and deleted duplicate literal -63 at position 2 of proof line 1848
-c WARNING: detected and deleted duplicate literal -64 at position 2 of proof line 1849
-c WARNING: detected and deleted duplicate literal -65 at position 2 of proof line 1902
-c WARNING: detected and deleted duplicate literal -66 at position 2 of proof line 1903
-c WARNING: detected and deleted duplicate literal -67 at position 2 of proof line 1904
-c WARNING: detected and deleted duplicate literal -68 at position 2 of proof line 1905
-c WARNING: detected and deleted duplicate literal -69 at position 2 of proof line 1950
-c WARNING: detected and deleted duplicate literal -70 at position 2 of proof line 1951
-c WARNING: detected and deleted duplicate literal -71 at position 2 of proof line 1952
-c WARNING: detected and deleted duplicate literal -72 at position 2 of proof line 1953
-c WARNING: detected and deleted duplicate literal -73 at position 2 of proof line 1990
-c WARNING: detected and deleted duplicate literal -74 at position 2 of proof line 1991
-c WARNING: detected and deleted duplicate literal -75 at position 2 of proof line 1992
-c WARNING: detected and deleted duplicate literal -76 at position 2 of proof line 1993
-c WARNING: detected and deleted duplicate literal -77 at position 2 of proof line 2022
-c WARNING: detected and deleted duplicate literal -78 at position 2 of proof line 2023
-c WARNING: detected and deleted duplicate literal -79 at position 2 of proof line 2024
-c WARNING: detected and deleted duplicate literal -80 at position 2 of proof line 2025
-c WARNING: detected and deleted duplicate literal -81 at position 2 of proof line 2046
-c WARNING: detected and deleted duplicate literal -82 at position 2 of proof line 2047
-c WARNING: detected and deleted duplicate literal -83 at position 2 of proof line 2048
-c WARNING: detected and deleted duplicate literal -84 at position 2 of proof line 2049
-c WARNING: detected and deleted duplicate literal -85 at position 2 of proof line 2062
-c WARNING: detected and deleted duplicate literal -86 at position 2 of proof line 2063
-c WARNING: detected and deleted duplicate literal -87 at position 2 of proof line 2064
-c WARNING: detected and deleted duplicate literal -88 at position 2 of proof line 2065
-c finished parsing, read 32875999 bytes from proof file
-c detected empty clause; start verification via backward checking
-c 1819 of 2070 clauses in core                            
-c 668585 of 771274 lemmas in core using 15908174 resolution steps
-c 0 RAT lemmas in core; 354639 redundant literals in core lemmas
-s VERIFIED
-c verification time: 11.426 seconds

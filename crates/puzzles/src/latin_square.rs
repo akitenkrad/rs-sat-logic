@@ -6,7 +6,7 @@
 //! Variable numbering (rows, columns, symbols all 0-based):
 //!
 //! ```text
-//! x(r, c, s) = (r * n + c) * n + s + 1     "cell (r, c) holds symbol s"
+//! x(r, c, s) = (r * n + c) * n + s     "cell (r, c) holds symbol s" (0-based; DIMACS adds 1)
 //! ```
 //!
 //! Clauses (pairwise "exactly one", no auxiliary variables):
@@ -19,8 +19,8 @@
 //! Around 42% holes is close to the hard region reported for QCP
 //! (Achlioptas, Gomes, Kautz, Selman 2000).
 
-use crate::cnf_util::{self, CnfBuilder, SplitMix64};
-use sat_core::Cnf;
+use encode::{AmoEncoding, CnfExt, SplitMix64, cnf_with_vars, exactly_one};
+use oxisat::{Cnf, Lit, Var};
 
 /// A partial latin square: `cells[r * order + c]` is a symbol in `0..order` or `None`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,38 +93,38 @@ pub fn to_text(inst: &LatinSquare) -> String {
     out
 }
 
-/// DIMACS variable for "cell (r, c) holds symbol s".
-pub fn var(n: usize, r: usize, c: usize, s: usize) -> i32 {
-    ((r * n + c) * n + s + 1) as i32
+/// The literal "cell (r, c) holds symbol s".
+pub fn var(n: usize, r: usize, c: usize, s: usize) -> Lit {
+    Var(((r * n + c) * n + s) as u32).pos_lit()
 }
 
 /// Encode the completion problem.
 pub fn encode(inst: &LatinSquare) -> Cnf {
     let n = inst.order;
-    let mut b = CnfBuilder::with_vars(n * n * n);
+    let mut cnf = cnf_with_vars(n * n * n);
     for i in 0..n {
         for j in 0..n {
-            let in_cell: Vec<i32> = (0..n).map(|s| var(n, i, j, s)).collect();
-            let in_row: Vec<i32> = (0..n).map(|c| var(n, i, c, j)).collect();
-            let in_col: Vec<i32> = (0..n).map(|r| var(n, r, i, j)).collect();
-            b.exactly_one(&in_cell); // cell (i, j)
-            b.exactly_one(&in_row); // symbol j in row i
-            b.exactly_one(&in_col); // symbol j in column i
+            let in_cell: Vec<Lit> = (0..n).map(|s| var(n, i, j, s)).collect();
+            let in_row: Vec<Lit> = (0..n).map(|c| var(n, i, c, j)).collect();
+            let in_col: Vec<Lit> = (0..n).map(|r| var(n, r, i, j)).collect();
+            exactly_one(&mut cnf, &in_cell, AmoEncoding::Pairwise); // cell (i, j)
+            exactly_one(&mut cnf, &in_row, AmoEncoding::Pairwise); // symbol j in row i
+            exactly_one(&mut cnf, &in_col, AmoEncoding::Pairwise); // symbol j in column i
         }
     }
     for (i, cell) in inst.cells.iter().enumerate() {
         if let Some(s) = cell {
-            b.add_unit(var(n, i / n, i % n, *s as usize));
+            cnf.add_unit(var(n, i / n, i % n, *s as usize));
         }
     }
-    b.build()
+    cnf
 }
 
 /// Read the symbol of each cell from a model.
 pub fn decode(inst: &LatinSquare, model: &[bool]) -> Square {
     let n = inst.order;
     let values = (0..n * n)
-        .map(|i| (0..n).find(|&s| model[var(n, i / n, i % n, s) as usize - 1]).unwrap_or(n) as u16)
+        .map(|i| (0..n).find(|&s| model[var(n, i / n, i % n, s).var().index()]).unwrap_or(n) as u16)
         .collect();
     Square { values }
 }
@@ -181,15 +181,15 @@ pub fn render_instance(inst: &LatinSquare) -> String {
     draw(inst.order, |i| inst.cells[i])
 }
 
-/// Solve with the series' SAT solver.
+/// Solve with oxisat.
 pub fn solve(inst: &LatinSquare) -> Option<Square> {
-    solvers::solve(&encode(inst)).map(|m| decode(inst, &m))
+    encode::solve(&encode(inst)).map(|m| decode(inst, &m))
 }
 
 /// Count completions (up to `limit`) with blocking clauses on the `x` variables.
 pub fn count_solutions(inst: &LatinSquare, limit: usize) -> usize {
     let n = inst.order;
-    cnf_util::count_models(&encode(inst), &cnf_util::first_vars(n * n * n), limit)
+    encode::count_models(&encode(inst), &encode::first_vars(n * n * n), limit)
 }
 
 /// A random latin square by the Jacobson–Matthews Markov chain (1996).
@@ -345,19 +345,18 @@ mod tests {
         for seed in 0..5 {
             let inst = generate_qcp(8, 0.42, seed);
             let cnf = encode(&inst);
-            let model = solvers::solve(&cnf).expect("satisfiable by construction");
-            assert!(sat_core::check_model(&cnf, &model));
+            let model = encode::solve(&cnf).expect("satisfiable by construction");
+            assert!(oxisat::check_model(&cnf, &model).is_ok());
             verify(&inst, &decode(&inst, &model)).unwrap();
         }
     }
 
     #[test]
-    #[ignore = "slow; run with --release -- --ignored"]
     fn bundled_instances_solve_and_verify() {
         for (name, inst) in instances() {
             let cnf = encode(&inst);
-            let model = solvers::solve(&cnf).expect("satisfiable by construction");
-            assert!(sat_core::check_model(&cnf, &model), "{name}");
+            let model = encode::solve(&cnf).expect("satisfiable by construction");
+            assert!(oxisat::check_model(&cnf, &model).is_ok(), "{name}");
             verify(&inst, &decode(&inst, &model)).unwrap();
         }
     }

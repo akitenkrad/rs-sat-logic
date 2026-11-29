@@ -9,14 +9,15 @@
 
 use crate::formula::Formula::{self, *};
 use crate::semantics::Valuation;
-use sat_core::Cnf;
+use encode::{CnfExt, cnf_with_vars};
+use oxisat::{Cnf, Lit, Var};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A CNF obtained by distribution, with the names of its variables.
 #[derive(Clone, Debug)]
 pub struct NaiveCnf {
     pub cnf: Cnf,
-    /// `names[v - 1]` is the name of DIMACS variable `v`.
+    /// `names[v]` is the name of variable `Var(v)`.
     pub names: Vec<String>,
 }
 
@@ -27,7 +28,7 @@ pub struct NaiveCnf {
 /// which keeps the result equivalent.
 pub fn naive_cnf(f: &Formula) -> NaiveCnf {
     let names: Vec<String> = f.variables().into_iter().collect();
-    let index: BTreeMap<&str, i32> = names.iter().enumerate().map(|(i, x)| (x.as_str(), i as i32 + 1)).collect();
+    let index: BTreeMap<&str, Lit> = names.iter().enumerate().map(|(i, x)| (x.as_str(), Var(i as u32).pos_lit())).collect();
     let clauses = distribute(f, true, &index);
     let cnf = Cnf {
         num_vars: names.len(),
@@ -37,7 +38,7 @@ pub fn naive_cnf(f: &Formula) -> NaiveCnf {
 }
 
 /// Clauses of `f` (if `positive`) or of `¬f`, as sorted literal lists.
-fn distribute(f: &Formula, positive: bool, index: &BTreeMap<&str, i32>) -> Vec<Vec<i32>> {
+fn distribute(f: &Formula, positive: bool, index: &BTreeMap<&str, Lit>) -> Vec<Vec<Lit>> {
     let and_of = |a: &Formula, pa, b: &Formula, pb| {
         let mut cs = distribute(a, pa, index);
         cs.extend(distribute(b, pb, index));
@@ -47,7 +48,7 @@ fn distribute(f: &Formula, positive: bool, index: &BTreeMap<&str, i32>) -> Vec<V
     match (f, positive) {
         (True, true) | (False, false) => vec![],
         (True, false) | (False, true) => vec![vec![]],
-        (Var(x), p) => vec![vec![if p { index[x.as_str()] } else { -index[x.as_str()] }]],
+        (Formula::Var(x), p) => vec![vec![if p { index[x.as_str()] } else { !index[x.as_str()] }]],
         (Not(a), p) => distribute(a, !p, index),
         (And(a, b), true) | (Or(a, b), false) => and_of(a, positive, b, positive),
         (Or(a, b), true) | (And(a, b), false) => or_of(a, positive, b, positive),
@@ -68,12 +69,12 @@ fn distribute(f: &Formula, positive: bool, index: &BTreeMap<&str, i32>) -> Vec<V
 }
 
 /// Distribute: `(C1 ∧ … ∧ Cm) ∨ (D1 ∧ … ∧ Dn)` is `⋀ (Ci ∨ Dj)` over all pairs.
-fn cross_product(left: &[Vec<i32>], right: &[Vec<i32>]) -> Vec<Vec<i32>> {
+fn cross_product(left: &[Vec<Lit>], right: &[Vec<Lit>]) -> Vec<Vec<Lit>> {
     let mut out = Vec::new();
     for c in left {
         for d in right {
-            let merged: BTreeSet<i32> = c.iter().chain(d).copied().collect();
-            if !merged.iter().any(|&l| merged.contains(&-l)) {
+            let merged: BTreeSet<Lit> = c.iter().chain(d).copied().collect();
+            if !merged.iter().any(|&l| merged.contains(&!l)) {
                 out.push(merged.into_iter().collect());
             }
         }
@@ -85,12 +86,12 @@ fn cross_product(left: &[Vec<i32>], right: &[Vec<i32>]) -> Vec<Vec<i32>> {
 #[derive(Clone, Debug)]
 pub struct Tseitin {
     pub cnf: Cnf,
-    /// `names[v - 1]` is the name of DIMACS variable `v`; auxiliary variables are `_t1`, `_t2`, ….
+    /// `names[v]` is the name of variable `Var(v)`; auxiliary variables are `_t1`, `_t2`, ….
     pub names: Vec<String>,
-    /// The original variables are numbered `1..=num_original`, in sorted order.
+    /// The original variables are `Var(0)..Var(num_original)`, in sorted order of their names.
     pub num_original: usize,
     /// Each auxiliary variable together with the subformula it stands for.
-    pub definitions: Vec<(i32, Formula)>,
+    pub definitions: Vec<(Var, Formula)>,
 }
 
 /// Apply the Tseitin transformation to `f`.
@@ -103,14 +104,14 @@ pub struct Tseitin {
 pub fn tseitin(f: &Formula) -> Tseitin {
     let names: Vec<String> = f.variables().into_iter().collect();
     let mut builder = TseitinBuilder {
-        cnf: Cnf::new(names.len()),
-        index: names.iter().enumerate().map(|(i, x)| (x.clone(), i as i32 + 1)).collect(),
+        cnf: cnf_with_vars(names.len()),
+        index: names.iter().enumerate().map(|(i, x)| (x.clone(), Var(i as u32).pos_lit())).collect(),
         cache: BTreeMap::new(),
         definitions: Vec::new(),
         names: names.clone(),
     };
     let root = builder.literal(f);
-    builder.cnf.add_clause([root]);
+    builder.cnf.add_unit(root);
     Tseitin {
         cnf: builder.cnf,
         names: builder.names,
@@ -121,45 +122,46 @@ pub fn tseitin(f: &Formula) -> Tseitin {
 
 struct TseitinBuilder {
     cnf: Cnf,
-    index: BTreeMap<String, i32>,
-    cache: BTreeMap<Formula, i32>,
-    definitions: Vec<(i32, Formula)>,
+    index: BTreeMap<String, Lit>,
+    cache: BTreeMap<Formula, Lit>,
+    definitions: Vec<(Var, Formula)>,
     names: Vec<String>,
 }
 
 impl TseitinBuilder {
     /// A literal equivalent to `f`, adding defining clauses as needed.
-    fn literal(&mut self, f: &Formula) -> i32 {
+    fn literal(&mut self, f: &Formula) -> Lit {
         match f {
-            Var(x) => return self.index[x],
-            Not(a) => return -self.literal(a),
+            Formula::Var(x) => return self.index[x],
+            Not(a) => return !self.literal(a),
             _ => {}
         }
         if let Some(&t) = self.cache.get(f) {
             return t;
         }
         // Children first, so auxiliary variables are numbered in post-order and
-        // `definitions[i]` describes variable `num_original + i + 1`.
+        // `definitions[i]` describes variable `Var(num_original + i)`.
         let (a, b) = match f {
             And(a, b) | Or(a, b) | Implies(a, b) | Iff(a, b) => (self.literal(a), self.literal(b)),
-            _ => (0, 0),
+            _ => (Lit(0), Lit(0)),
         };
-        let t = self.cnf.new_var();
+        let tv = self.cnf.new_var();
+        let t = tv.pos_lit();
         self.names.push(format!("_t{}", self.definitions.len() + 1));
-        let gate: Vec<Vec<i32>> = match f {
+        let gate: Vec<Vec<Lit>> = match f {
             True => vec![vec![t]],
-            False => vec![vec![-t]],
-            And(..) => vec![vec![-t, a], vec![-t, b], vec![t, -a, -b]],
-            Or(..) => vec![vec![-t, a, b], vec![t, -a], vec![t, -b]],
-            Implies(..) => vec![vec![-t, -a, b], vec![t, a], vec![t, -b]],
-            Iff(..) => vec![vec![-t, -a, b], vec![-t, a, -b], vec![t, a, b], vec![t, -a, -b]],
-            Var(_) | Not(_) => unreachable!(),
+            False => vec![vec![!t]],
+            And(..) => vec![vec![!t, a], vec![!t, b], vec![t, !a, !b]],
+            Or(..) => vec![vec![!t, a, b], vec![t, !a], vec![t, !b]],
+            Implies(..) => vec![vec![!t, !a, b], vec![t, a], vec![t, !b]],
+            Iff(..) => vec![vec![!t, !a, b], vec![!t, a, !b], vec![t, a, b], vec![t, !a, !b]],
+            Formula::Var(_) | Not(_) => unreachable!(),
         };
         for clause in gate {
             self.cnf.add_clause(clause);
         }
         self.cache.insert(f.clone(), t);
-        self.definitions.push((t, f.clone()));
+        self.definitions.push((tv, f.clone()));
         t
     }
 }
@@ -186,7 +188,8 @@ mod tests {
     use crate::formula::*;
     use crate::random::{Rng, random_formula};
     use crate::semantics::*;
-    use sat_core::{brute_force_sat, check_model, count_models};
+    use encode::brute::{brute_force_sat, count_all_models as count_models};
+    use oxisat::check_model;
 
     /// (x1 ∧ y1) ∨ … ∨ (xn ∧ yn): distribution needs 2^n clauses.
     fn blowup(n: usize) -> Formula {
@@ -201,7 +204,7 @@ mod tests {
             let naive = naive_cnf(&f);
             for v in all_valuations(&naive.names) {
                 let model: Vec<bool> = naive.names.iter().map(|x| v[x]).collect();
-                assert_eq!(check_model(&naive.cnf, &model), f.eval(&v), "{f}");
+                assert_eq!(check_model(&naive.cnf, &model).is_ok(), f.eval(&v), "{f}");
             }
         }
     }
@@ -221,6 +224,7 @@ mod tests {
             // The CNF side is decided by a #SAT search (2^vars is too many to
             // enumerate here); the formula side by its truth table.
             let count = count_models(&t.cnf).models;
+            assert_eq!(encode::solve(&t.cnf).is_some(), count > 0, "oxisat disagrees on {f}");
             let cnf_model = if t.cnf.num_vars <= 16 { brute_force_sat(&t.cnf) } else { None };
             assert_eq!(count > 0, is_satisfiable(&f), "{f}");
             if t.cnf.num_vars <= 16 {
@@ -238,7 +242,7 @@ mod tests {
             // Completeness direction: every model of f extends to a CNF model,
             // and because the extension is unique the model counts agree.
             for v in models(&f) {
-                assert!(check_model(&t.cnf, &t.extend(&v)), "{f}");
+                assert!(check_model(&t.cnf, &t.extend(&v)).is_ok(), "{f}");
             }
             assert_eq!(count, models(&f).len() as u128, "{f}");
         }

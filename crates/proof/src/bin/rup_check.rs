@@ -2,7 +2,7 @@
 //!
 //! Prints `s VERIFIED` (exit 0) or `s NOT VERIFIED` with the reason (exit 1).
 
-use sat_core::parse_dimacs;
+use oxisat::dimacs;
 use std::process::exit;
 use std::time::Instant;
 
@@ -14,7 +14,14 @@ fn main() {
     }
     let ignore_deletions = args.iter().any(|a| a == "--ignore-deletions");
     let start = Instant::now();
-    let cnf = parse_dimacs(&args[1]);
+    let text = std::fs::read_to_string(&args[1]).unwrap_or_else(|e| {
+        eprintln!("cannot read {}: {e}", args[1]);
+        exit(2)
+    });
+    let cnf = dimacs::parse_str(&text).unwrap_or_else(|e| {
+        eprintln!("cannot parse {}: {e}", args[1]);
+        exit(2)
+    });
     let bytes = std::fs::read(&args[2]).unwrap_or_else(|e| {
         eprintln!("cannot read {}: {e}", args[2]);
         exit(2)

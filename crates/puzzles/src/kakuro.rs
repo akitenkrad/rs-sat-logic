@@ -4,7 +4,7 @@
 //! **Variables.** White cells are numbered `k = 0, 1, ...` in row-major order.
 //!
 //! ```text
-//! x(k, d) = 9 * k + d          d = 1..=9     "white cell k holds digit d"
+//! x(k, d) = 9 * k + d - 1      d = 1..=9     "white cell k holds digit d" (0-based)
 //! y(run, j)  (allocated after all x)          "run uses the j-th digit set"
 //! ```
 //!
@@ -19,8 +19,9 @@
 //! * channelling (redundant, helps propagation):
 //!   `x(k, d) → ⋁ {y(run, j) | d ∈ set_j}`.
 
-use crate::cnf_util::{self, CnfBuilder, SplitMix64};
-use sat_core::Cnf;
+use encode::cardinality::amo_pairwise;
+use encode::{AmoEncoding, CnfExt, SplitMix64, cnf_with_vars, exactly_one};
+use oxisat::{Cnf, Lit, Var};
 
 /// One square of the grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,48 +178,54 @@ fn white_index(inst: &Kakuro) -> Vec<Option<usize>> {
         .collect()
 }
 
-/// DIMACS variable `x(k, d)` for white cell number `k` and digit `d`.
-pub fn var(k: usize, d: usize) -> i32 {
-    (9 * k + d) as i32
+/// The literal `x(k, d)`: white cell number `k` holds digit `d` (`1..=9`).
+pub fn var(k: usize, d: usize) -> Lit {
+    Var((9 * k + d - 1) as u32).pos_lit()
+}
+
+/// The `x` variables (the decision variables; the `y` are auxiliary).
+pub fn digit_vars(inst: &Kakuro) -> Vec<Var> {
+    let num_white = inst.cells.iter().filter(|c| **c == Cell::White).count();
+    encode::first_vars(9 * num_white)
 }
 
 /// Encode the puzzle (see the module documentation).
 pub fn encode(inst: &Kakuro) -> Cnf {
     let white = white_index(inst);
     let num_white = white.iter().flatten().count();
-    let mut b = CnfBuilder::with_vars(9 * num_white);
+    let mut cnf = cnf_with_vars(9 * num_white);
     for k in 0..num_white {
-        let digits: Vec<i32> = (1..=9).map(|d| var(k, d)).collect();
-        b.exactly_one(&digits);
+        let digits: Vec<Lit> = (1..=9).map(|d| var(k, d)).collect();
+        exactly_one(&mut cnf, &digits, AmoEncoding::Pairwise);
     }
     for run in runs(inst) {
         let ks: Vec<usize> = run.cells.iter().map(|&i| white[i].expect("run cells are white")).collect();
         for d in 1..=9 {
-            let uses: Vec<i32> = ks.iter().map(|&k| var(k, d)).collect();
-            b.at_most_one(&uses);
+            let uses: Vec<Lit> = ks.iter().map(|&k| var(k, d)).collect();
+            amo_pairwise(&mut cnf, &uses);
         }
-        encode_sum(&mut b, &ks, run.sum);
+        encode_sum(&mut cnf, &ks, run.sum);
     }
-    b.build()
+    cnf
 }
 
 /// Sum constraint of one run via its allowed digit sets.
-fn encode_sum(b: &mut CnfBuilder, ks: &[usize], sum: u32) {
+fn encode_sum(cnf: &mut Cnf, ks: &[usize], sum: u32) {
     let sets = combinations(ks.len(), sum);
-    let choice = b.new_vars(sets.len());
-    b.exactly_one(&choice); // an empty list gives the empty clause: UNSAT
+    let choice: Vec<Lit> = cnf.new_vars(sets.len()).into_iter().map(Var::pos_lit).collect();
+    exactly_one(cnf, &choice, AmoEncoding::Pairwise); // an empty list gives the empty clause: UNSAT
     for (&y, &set) in choice.iter().zip(&sets) {
         for &k in ks {
-            let mut clause = vec![-y];
+            let mut clause = vec![!y];
             clause.extend((1..=9).filter(|d| set & (1 << d) != 0).map(|d| var(k, d)));
-            b.add_clause(clause);
+            cnf.add_clause(clause);
         }
     }
     for &k in ks {
         for d in 1..=9 {
-            let mut clause = vec![-var(k, d)];
+            let mut clause = vec![!var(k, d)];
             clause.extend(choice.iter().zip(&sets).filter(|&(_, set)| set & (1 << d) != 0).map(|(&y, _)| y));
-            b.add_clause(clause);
+            cnf.add_clause(clause);
         }
     }
 }
@@ -227,7 +234,7 @@ fn encode_sum(b: &mut CnfBuilder, ks: &[usize], sum: u32) {
 pub fn decode(inst: &Kakuro, model: &[bool]) -> Digits {
     let values = white_index(inst)
         .iter()
-        .map(|k| k.map_or(0, |k| (1..=9).find(|&d| model[var(k, d) as usize - 1]).unwrap_or(0) as u8))
+        .map(|k| k.map_or(0, |k| (1..=9).find(|&d| model[var(k, d).var().index()]).unwrap_or(0) as u8))
         .collect();
     Digits { values }
 }
@@ -298,15 +305,14 @@ pub fn render(inst: &Kakuro, sol: &Digits) -> String {
     })
 }
 
-/// Solve with the series' SAT solver.
+/// Solve with oxisat.
 pub fn solve(inst: &Kakuro) -> Option<Digits> {
-    solvers::solve(&encode(inst)).map(|m| decode(inst, &m))
+    encode::solve(&encode(inst)).map(|m| decode(inst, &m))
 }
 
 /// Count solutions (up to `limit`) with blocking clauses on the `x` variables.
 pub fn count_solutions(inst: &Kakuro, limit: usize) -> usize {
-    let num_white = inst.cells.iter().filter(|c| **c == Cell::White).count();
-    cnf_util::count_models(&encode(inst), &cnf_util::first_vars(9 * num_white), limit)
+    encode::count_models(&encode(inst), &digit_vars(inst), limit)
 }
 
 /// Parse a layout: rows of `X` (block) and `.` (white) characters; lines
@@ -465,6 +471,9 @@ pub fn generate(layout: &Kakuro, seed: u64, max_tries: usize) -> Option<(Kakuro,
 /// The white squares (grid indices) that hold a digit other than `values[i]`
 /// in some solution of `inst`. One SAT call per square, except that every
 /// square differing in a solution found along the way is ambiguous too.
+///
+/// The result is the exact set of ambiguous squares, so it does not depend
+/// on which solutions the solver happens to find.
 pub fn ambiguous_squares(inst: &Kakuro, values: &[u8]) -> Vec<usize> {
     let cnf = encode(inst);
     let white = white_index(inst);
@@ -474,12 +483,9 @@ pub fn ambiguous_squares(inst: &Kakuro, values: &[u8]) -> Vec<usize> {
         if ambiguous[i] {
             continue;
         }
-        let mut probe = Cnf {
-            num_vars: cnf.num_vars,
-            clauses: cnf.clauses.clone(),
-        };
-        probe.clauses.push(vec![-var(k, values[i] as usize)]);
-        if let Some(model) = solvers::solve(&probe) {
+        let mut probe = cnf.clone();
+        probe.add_unit(!var(k, values[i] as usize));
+        if let Some(model) = encode::solve(&probe) {
             let other = decode(inst, &model);
             for j in 0..values.len() {
                 ambiguous[j] |= other.values[j] != values[j];
@@ -545,8 +551,8 @@ mod tests {
         // Rows a+b = 3, c+d = 4; columns a+c = 4, b+d = 3: only a=1, b=2, c=3, d=1.
         let inst = parse("X  4\\ 3\\\n\\3 . .\n\\4 . .").unwrap();
         let cnf = encode(&inst);
-        let model = solvers::solve(&cnf).expect("satisfiable");
-        assert!(sat_core::check_model(&cnf, &model));
+        let model = encode::solve(&cnf).expect("satisfiable");
+        assert!(oxisat::check_model(&cnf, &model).is_ok());
         let sol = decode(&inst, &model);
         verify(&inst, &sol).unwrap();
         assert_eq!(count_solutions(&inst, 5), 1);
@@ -576,15 +582,15 @@ mod tests {
     fn bundled_instances_are_unique_and_verify() {
         for (name, inst) in instances() {
             let cnf = encode(&inst);
-            let model = solvers::solve(&cnf).expect("satisfiable");
-            assert!(sat_core::check_model(&cnf, &model), "{name}");
+            let model = encode::solve(&cnf).expect("satisfiable");
+            assert!(oxisat::check_model(&cnf, &model).is_ok(), "{name}");
             verify(&inst, &decode(&inst, &model)).unwrap();
             assert_eq!(count_solutions(&inst, 2), 1, "{name} must be unique");
         }
     }
 
     #[test]
-    #[ignore = "regenerates every bundled file; run with --release -- --ignored"]
+    #[ignore = "regenerates every bundled file; the 10x10 recipe takes more than 10 min with oxisat"]
     fn bundled_files_match_their_recipes() {
         let all = instances();
         let layouts = layouts();

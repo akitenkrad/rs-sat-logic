@@ -6,7 +6,7 @@ version = 4
 name = "encode"
 version = "0.1.0"
 dependencies = [
- "sat-core",
+ "oxisat",
 ]
 
 [[package]]
@@ -15,25 +15,31 @@ version = "0.1.0"
 dependencies = [
  "encode",
  "logic",
+ "oxisat",
  "proof",
  "puzzles",
  "resolution",
- "sat-core",
- "solvers",
 ]
 
 [[package]]
 name = "logic"
 version = "0.1.0"
 dependencies = [
- "sat-core",
+ "encode",
+ "oxisat",
 ]
+
+[[package]]
+name = "oxisat"
+version = "0.1.0"
+source = "git+https://github.com/akitenkrad/rs-oxisat?rev=7797c63c9af77ad6cde4fa8e5ea543599ed73705#7797c63c9af77ad6cde4fa8e5ea543599ed73705"
 
 [[package]]
 name = "proof"
 version = "0.1.0"
 dependencies = [
- "sat-core",
+ "encode",
+ "oxisat",
 ]
 
 [[package]]
@@ -41,24 +47,13 @@ name = "puzzles"
 version = "0.1.0"
 dependencies = [
  "encode",
- "sat-core",
- "solvers",
+ "oxisat",
 ]
 
 [[package]]
 name = "resolution"
 version = "0.1.0"
 dependencies = [
- "sat-core",
-]
-
-[[package]]
-name = "sat-core"
-version = "0.1.0"
-
-[[package]]
-name = "solvers"
-version = "0.1.0"
-dependencies = [
- "sat-core",
+ "encode",
+ "oxisat",
 ]

@@ -8,9 +8,10 @@
 //! forbid "all red" and "all blue": one clause of negative and one of positive
 //! literals.
 
-use sat_core::Cnf;
+use crate::cnf::{CnfExt, cnf_with_vars};
+use oxisat::{Cnf, Lit, Var};
 
-/// The canonical encoding (identical, clause by clause, to `prototype/gen.py`):
+/// The canonical encoding:
 /// both clauses for every progression, then the unit clause `[1]`, which
 /// breaks the red/blue swap symmetry.
 pub fn vdw(n: usize, k: usize) -> Cnf {
@@ -19,17 +20,22 @@ pub fn vdw(n: usize, k: usize) -> Cnf {
 
 /// The encoding with or without fixing the colour of 1.
 pub fn vdw_with(n: usize, k: usize, fix_first: bool) -> Cnf {
-    let mut cnf = Cnf::new(n);
+    let mut cnf = cnf_with_vars(n);
     for (a, d) in progressions(n, k) {
-        let ap: Vec<i32> = (0..k).map(|j| (a + j * d) as i32).collect();
-        let negated: Vec<i32> = ap.iter().map(|&x| -x).collect();
+        let ap: Vec<Lit> = (0..k).map(|j| number(a + j * d)).collect();
+        let negated: Vec<Lit> = ap.iter().map(|&x| !x).collect();
         cnf.add_clause(ap);
         cnf.add_clause(negated);
     }
     if fix_first {
-        cnf.add_clause([1]);
+        cnf.add_clause([number(1)]);
     }
     cnf
+}
+
+/// The literal "number `i` (1-based) is red": variable `i - 1`.
+pub fn number(i: usize) -> Lit {
+    Var((i - 1) as u32).pos_lit()
 }
 
 /// All `(a, d)` with `d ≥ 1` and `a + (k-1)·d ≤ n`, ordered by `a` then `d`.
@@ -82,7 +88,7 @@ pub fn brute_force(n: usize, k: usize) -> BruteForce {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sat_core::brute_force_sat;
+    use crate::brute::brute_force_sat;
 
     #[test]
     fn w_2_3_is_nine() {
@@ -93,10 +99,17 @@ mod tests {
     }
 
     #[test]
+    fn w_2_4_is_thirty_five() {
+        let m = crate::solve::solve(&vdw(34, 4)).expect("1..34 can be 2-coloured");
+        assert!(monochromatic_progression(&m, 4).is_none());
+        assert!(crate::solve::solve(&vdw(35, 4)).is_none());
+    }
+
+    #[test]
     fn symmetry_halves_the_count() {
         for n in 1..=8 {
-            let all = sat_core::brute_force_count(&vdw_with(n, 3, false));
-            let fixed = sat_core::brute_force_count(&vdw_with(n, 3, true));
+            let all = crate::brute::brute_force_count(&vdw_with(n, 3, false));
+            let fixed = crate::brute::brute_force_count(&vdw_with(n, 3, true));
             assert_eq!(all, 2 * fixed);
             assert_eq!(all, brute_force(n, 3).valid);
         }

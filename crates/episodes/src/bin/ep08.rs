@@ -1,185 +1,219 @@
-//! Episode 8: CDCL. Clause learning (1UIP) and backjumping, then deletion of
-//! learnt clauses; Kakuro, Star Battle (learnt clauses read in puzzle terms)
-//! and triangular peg solitaire (a time-indexed planning encoding).
+//! Episode 8: CDCL. The learnt clauses of oxisat, read three ways: in its
+//! trace (`OXISAT_TRACE=1`), through `learnt_clauses()`, and through a proof
+//! sink that receives every one of them. Each learnt clause C is checked to be
+//! a logical consequence of the original clauses F: F ∧ ¬C is UNSAT (decided by
+//! a second oxisat solver, and on a small instance also by brute force and by
+//! Davis–Putnam resolution). Then Kakuro, Star Battle (learnt clauses read in puzzle terms)
+//! and a 25×25 Sudoku.
 //!
-//! usage: ep08 [--full] [--conflicts N]
-//!   --full       run basic CDCL on schur-4-45 to the end (about 150 s)
-//!   --conflicts  conflict budget for the basic runs without --full (default 150000)
+//! usage: ep08 [trace]
+//!   trace  solve W(2,3) at n = 9 only; run as
+//!          `OXISAT_TRACE=1 cargo run --release --bin ep08 -- trace`
+//!          to see oxisat's decisions, conflicts and learnt clauses on stderr
 
-use episodes::{group, heading, print_table, timed};
-use puzzles::{kakuro, peg_solitaire, star_battle};
-use sat_core::{Cnf, check_model};
-use solvers::instances::{ramsey, schur, vdw};
-use solvers::{Drat, Limits, Outcome, Stats, cdcl, cdcl_basic, dpll2wl};
+use encode::brute::brute_force_sat;
+use encode::ramsey::pigeonhole;
+use encode::{schur, vdw};
+use episodes::limits::Args;
+use episodes::{group, heading, print_table, secs, stats_cells, timed};
+use oxisat::{Cnf, Lit, SolveResult, Solver};
+use proof::{MemoryProof, Step};
+use puzzles::{kakuro, star_battle, sudoku};
+use resolution::{DpOutcome, VarOrder, davis_putnam};
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let full = args.iter().any(|a| a == "--full");
-    let budget = flag_value(&args, "--conflicts").unwrap_or(150_000);
+    let args = Args::parse();
     println!("# Episode 8: conflict-driven clause learning");
-    dpll_versus_cdcl();
-    schur_4_45(if full { u64::MAX } else { budget });
+    if args.has("trace") {
+        trace();
+        return;
+    }
+    println!("\nFor oxisat's trace of the small example below, run");
+    println!("`OXISAT_TRACE=1 cargo run --release --bin ep08 -- trace` (the trace is written to stderr).");
+    small_example();
+    learnt_clauses_are_consequences();
     kakuro_puzzles();
     star_battle_puzzles();
-    peg_solitaire_starts();
+    big_sudoku();
 }
 
-fn flag_value(args: &[String], flag: &str) -> Option<u64> {
-    let i = args.iter().position(|a| a == flag)?;
-    Some(
-        args.get(i + 1)
-            .and_then(|v| v.parse().ok())
-            .unwrap_or_else(|| panic!("{flag} needs a number")),
-    )
+/// `R3` (number 3 is red) or `B3` (number 3 is blue, i.e. not red) in the van der Waerden encoding.
+fn vdw_name(l: Lit) -> String {
+    format!("{}{}", if l.sign() { "B" } else { "R" }, l.var().index() + 1)
 }
 
-fn verdict(outcome: &Outcome, cnf: &Cnf) -> String {
-    match outcome {
-        Outcome::Sat(m) if check_model(cnf, m) => "SAT (model OK)".into(),
-        Outcome::Sat(_) => "SAT (MODEL WRONG)".into(),
-        Outcome::Unsat => "UNSAT".into(),
-        Outcome::Unknown => "gave up".into(),
-    }
-}
-
-fn to_outcome((model, stats): (Option<Vec<bool>>, Stats)) -> (Outcome, Stats) {
-    (model.map_or(Outcome::Unsat, Outcome::Sat), stats)
-}
-
-fn dpll_versus_cdcl() {
-    heading("DPLL + 2WL versus basic CDCL (same static order: lowest variable, false first)");
-    let cases = [
-        ("schur-3-14", schur(14, 3)),
-        ("vdw-2-4-35", vdw(35, 4)),
-        ("schur-4-44", schur(44, 4)),
-        ("ramsey-4-4-17", ramsey(17, 4)),
-    ];
-    let mut rows = Vec::new();
-    for (name, cnf) in &cases {
-        let ((d, ds), dsecs) = timed(|| dpll2wl::solve(cnf, &Limits::seconds(20.0)));
-        let ((c, cs), csecs) = timed(|| cdcl_basic::solve_limited(cnf, None, &Limits::seconds(20.0)));
-        rows.push(vec![
-            name.to_string(),
-            verdict(&d, cnf),
-            group(ds.decisions as u128),
-            format!("{dsecs:.2}"),
-            verdict(&c, cnf),
-            group(cs.decisions as u128),
-            group(cs.conflicts as u128),
-            format!("{csecs:.2}"),
-        ]);
-    }
-    print_table(
-        &["instance", "DPLL", "decisions", "time (s)", "CDCL", "decisions", "conflicts", "time (s)"],
-        &rows,
-    );
-    println!("\nLimit: 20 s per run.");
-}
-
-/// The configuration of `cdcl` with every technique off except (optionally) deletion.
-fn static_options(deletion: bool) -> cdcl::Options {
-    cdcl::Options {
-        vsids: false,
-        phase_saving: false,
-        restarts: false,
-        deletion,
-        minimize: false,
-        ..cdcl::Options::default()
-    }
-}
-
-/// A solver call to be timed.
-type SolverRun<'a> = Box<dyn Fn() -> (Outcome, Stats) + 'a>;
-
-fn schur_4_45(budget: u64) {
-    let limits = Limits {
-        max_conflicts: budget,
-        ..Limits::default()
-    };
-    let title = if budget == u64::MAX {
-        "Schur S(4), n = 45: basic CDCL, then deletion of learnt clauses".to_string()
+fn clause_text(c: &[Lit], name: &dyn Fn(Lit) -> String) -> String {
+    if c.is_empty() {
+        "⊥".to_string()
     } else {
-        format!(
-            "Schur S(4), n = 45: basic CDCL (first {} conflicts), then deletion of learnt clauses",
-            group(budget as u128)
-        )
-    };
-    heading(&title);
-    let cnf = schur(45, 4);
-    let runs: [(&str, SolverRun); 3] = [
-        ("cdcl_basic", Box::new(|| cdcl_basic::solve_limited(&cnf, None, &limits))),
-        (
-            "cdcl, all options off",
-            Box::new(|| cdcl::solve_limited(&cnf, &static_options(false), None, &limits)),
-        ),
-        (
-            "cdcl, + deletion",
-            Box::new(|| to_outcome(cdcl::solve(&cnf, &static_options(true), None))),
-        ),
-    ];
+        c.iter().map(|&l| name(l)).collect::<Vec<_>>().join(" ∨ ")
+    }
+}
+
+/// Solve with a `MemoryProof` attached; the result, the solver and the proof steps.
+fn solve_with_proof(cnf: &Cnf) -> (SolveResult, Solver, Vec<Step>) {
+    let mut s = Solver::new();
+    let sink = MemoryProof::new();
+    s.set_proof(Box::new(sink.clone()));
+    encode::load(&mut s, cnf);
+    let r = s.solve();
+    (r, s, sink.take())
+}
+
+fn trace() {
+    let tracing = std::env::var_os("OXISAT_TRACE").is_some_and(|v| v == "1");
+    heading("W(2,3) at n = 9: 2-colour 1..9 with no monochromatic 3-term progression (variable i: number i is red)");
+    if !tracing {
+        println!("OXISAT_TRACE is not 1: no trace. Run `OXISAT_TRACE=1 cargo run --release --bin ep08 -- trace`.");
+    }
+    let cnf = vdw::vdw(9, 3);
+    let (r, s, steps) = solve_with_proof(&cnf);
+    println!("result: {r:?}; {} conflicts, {} decisions", s.stats().conflicts, s.stats().decisions);
+    println!("\nThe learnt clauses (also received by the proof sink), in DIMACS numbering and as colours:\n");
+    for (i, step) in steps.iter().filter(|s| !s.deletion).enumerate() {
+        let dimacs: Vec<String> = step.lits.iter().map(|l| l.to_dimacs().to_string()).collect();
+        println!("  {}. {} 0    {}", i + 1, dimacs.join(" "), clause_text(&step.lits, &vdw_name));
+    }
+    println!("The trace lines on stderr: `d <decisions> <level> <literal>` for a decision, then a line per");
+    println!("conflict and per learnt clause (literals in DIMACS numbering).");
+}
+
+fn small_example() {
+    heading("Every learnt clause of W(2,3) at n = 9 (1..9 cannot be 2-coloured), checked three ways");
+    println!("R3: number 3 is red; B3: number 3 is blue (not red). The encoding fixes 1 to red.\n");
+    let cnf = vdw::vdw(9, 3);
+    let (r, _, steps) = solve_with_proof(&cnf);
+    assert_eq!(r, SolveResult::Unsat);
+    let mut checker = Solver::new();
+    encode::load(&mut checker, &cnf);
     let mut rows = Vec::new();
-    for (name, run) in runs {
-        let ((outcome, stats), secs) = timed(run);
+    for (i, step) in steps.iter().filter(|s| !s.deletion).enumerate() {
+        let c = &step.lits;
+        let negated: Vec<Lit> = c.iter().map(|&l| !l).collect();
+        // 1. oxisat: F under the assumptions ¬C.
+        let by_oxisat = checker.solve_with(&negated) == SolveResult::Unsat;
+        // 2. Brute force over all 2^9 assignments of F ∧ ¬C.
+        let mut f_not_c = cnf.clone();
+        for &l in &negated {
+            f_not_c.clauses.push(vec![l]);
+        }
+        let by_brute = brute_force_sat(&f_not_c).is_none();
+        // 3. Resolution: Davis–Putnam elimination (episode 6) on F ∧ ¬C derives ⊥.
+        let dp = davis_putnam(&f_not_c, VarOrder::MinGrowth, 100_000);
+        let by_resolution = match dp.outcome {
+            DpOutcome::Unsatisfiable => format!("⊥ after {} eliminations", dp.steps.len()),
+            DpOutcome::Satisfiable => "satisfiable".into(),
+            DpOutcome::LimitReached => "limit".into(),
+        };
+        assert_eq!(dp.outcome, DpOutcome::Unsatisfiable);
+        assert!(by_oxisat && by_brute);
         rows.push(vec![
-            name.to_string(),
-            verdict(&outcome, &cnf),
-            group(stats.conflicts as u128),
-            group(stats.decisions as u128),
-            group((stats.learnt - stats.deleted) as u128),
-            group(stats.deleted as u128),
-            group(stats.propagations as u128),
-            format!("{:.1}", stats.watch_visits as f64 / stats.propagations.max(1) as f64),
-            format!("{secs:.1}"),
+            (i + 1).to_string(),
+            clause_text(c, &vdw_name),
+            yes(by_oxisat),
+            yes(by_brute),
+            by_resolution,
         ]);
     }
     print_table(
         &[
-            "solver",
-            "result",
-            "conflicts",
-            "decisions",
-            "learnt kept",
-            "deleted",
-            "propagations",
-            "watch visits / propagation",
-            "time (s)",
+            "#",
+            "learnt clause C",
+            "F ∧ ¬C UNSAT (oxisat)",
+            "(brute force)",
+            "Davis–Putnam resolution",
         ],
         &rows,
     );
-    println!("\n\"cdcl, all options off\" is the full solver with VSIDS, phase saving, restarts, deletion and");
-    println!("minimisation switched off: it repeats cdcl_basic's search exactly. Deletion keeps the search");
-    println!("almost the same size (conflicts) but makes every propagation cheaper (watch visits).");
-    if budget != u64::MAX {
-        println!("Run with --full to let basic CDCL finish (about 150 s).");
+    println!("\nThe last learnt clause is ⊥ (the empty clause): F itself is UNSAT.");
+}
+
+fn yes(b: bool) -> String {
+    if b { "yes".into() } else { "NO".into() }
+}
+
+fn learnt_clauses_are_consequences() {
+    heading("Learnt clauses on larger UNSAT instances: each C satisfies \"F ∧ ¬C is UNSAT\"");
+    let cases = [
+        ("schur-3-14", schur::schur(14, 3)),
+        ("vdw-2-4-35", vdw::vdw(35, 4)),
+        ("php-7-6", pigeonhole(7, 6)),
+    ];
+    let mut rows = Vec::new();
+    for (name, cnf) in &cases {
+        let ((r, s, steps), solve_secs) = timed(|| solve_with_proof(cnf));
+        assert_eq!(r, SolveResult::Unsat);
+        let in_db: Vec<Vec<Lit>> = s.learnt_clauses().map(<[Lit]>::to_vec).collect();
+        let units = in_db.iter().filter(|c| c.len() == 1).count();
+        assert_eq!(in_db.len() - units, s.num_learnts(), "learnt_clauses() = stored clauses + learnt units");
+        let lemmas: Vec<&Vec<Lit>> = steps.iter().filter(|s| !s.deletion).map(|s| &s.lits).collect();
+        let mut checker = Solver::new();
+        encode::load(&mut checker, cnf);
+        let ((ok, total), check_secs) = timed(|| {
+            let mut ok = 0;
+            for c in lemmas.iter().copied().chain(in_db.iter()) {
+                let negated: Vec<Lit> = c.iter().map(|&l| !l).collect();
+                if checker.solve_with(&negated) == SolveResult::Unsat {
+                    ok += 1;
+                }
+            }
+            (ok, lemmas.len() + in_db.len())
+        });
+        assert_eq!(ok, total, "{name}: a learnt clause is not implied");
+        let avg = lemmas.iter().map(|c| c.len()).sum::<usize>() as f64 / lemmas.len().max(1) as f64;
+        let mut row = vec![name.to_string()];
+        row.extend(stats_cells(s.stats()));
+        row.extend([
+            secs(solve_secs),
+            group(lemmas.len() as u128),
+            format!("{avg:.1}"),
+            format!("{} + {}", group(s.num_learnts() as u128), group(units as u128)),
+            format!("{} / {}", group(ok as u128), group(total as u128)),
+            secs(check_secs),
+        ]);
+        rows.push(row);
     }
+    print_table(
+        &[
+            "instance",
+            "conflicts",
+            "decisions",
+            "propagations",
+            "solve (s)",
+            "learnt (proof sink)",
+            "avg length",
+            "learnt_clauses(): stored + units",
+            "F ∧ ¬C UNSAT",
+            "check (s)",
+        ],
+        &rows,
+    );
+    println!("\nThe sink sees every learnt clause; learnt_clauses() shows the stored ones not yet deleted (num_learnts())");
+    println!("and the learnt units. Each check is one");
+    println!("call of solve_with(¬C) on a second solver holding only the original clauses F.");
 }
 
 fn kakuro_puzzles() {
-    heading("Kakuro with basic CDCL");
+    heading("Kakuro with oxisat");
     let mut rows = Vec::new();
     let mut shown = None;
     for (name, puzzle) in kakuro::instances() {
         let cnf = kakuro::encode(&puzzle);
-        let ((model, stats), secs) = timed(|| cdcl_basic::solve(&cnf, None));
-        let model = model.expect("bundled Kakuro are solvable");
-        let digits = kakuro::decode(&puzzle, &model);
+        let ((r, s, _), t) = timed(|| solve_with_proof(&cnf));
+        assert_eq!(r, SolveResult::Sat);
+        let digits = kakuro::decode(&puzzle, &encode::model_bools(&s));
         let check = kakuro::verify(&puzzle, &digits).map_or_else(|e| format!("FAILED: {e}"), |()| "OK".into());
         let solutions = kakuro::count_solutions(&puzzle, 2);
-        rows.push(vec![
+        assert_eq!(solutions, 1, "{name} must have a unique solution");
+        let mut row = vec![
             name.to_string(),
             format!("{}×{}", puzzle.width, puzzle.height),
             kakuro::runs(&puzzle).len().to_string(),
             format!("{} / {}", group(cnf.num_vars as u128), group(cnf.clauses.len() as u128)),
-            group(stats.decisions as u128),
-            group(stats.conflicts as u128),
-            check,
-            if solutions == 1 {
-                "unique".into()
-            } else {
-                format!("{solutions}+ solutions")
-            },
-            format!("{secs:.3}"),
-        ]);
+        ];
+        row.extend(stats_cells(s.stats()));
+        row.extend([check, "unique".into(), secs(t)]);
+        rows.push(row);
         if shown.is_none() {
             shown = Some((name, puzzle, digits));
         }
@@ -190,8 +224,9 @@ fn kakuro_puzzles() {
             "size",
             "runs",
             "vars / clauses",
-            "decisions",
             "conflicts",
+            "decisions",
+            "propagations",
             "rules check",
             "solutions",
             "time (s)",
@@ -199,60 +234,57 @@ fn kakuro_puzzles() {
         &rows,
     );
     if let Some((name, puzzle, digits)) = shown {
-        println!("\n{name}:\n\n{}\n{}", kakuro::render_instance(&puzzle), kakuro::render(&puzzle, &digits));
+        println!("\n{name}:\n");
+        episodes::code_block(&kakuro::render_instance(&puzzle));
+        println!();
+        episodes::code_block(&kakuro::render(&puzzle, &digits));
     }
 }
 
-/// A learnt clause over star variables, in words; `None` if it mentions auxiliary variables.
-fn star_clause_in_words(n: usize, clause: &[i32]) -> Option<String> {
+/// A clause over star variables in words; `None` if it mentions auxiliary variables.
+fn star_clause_in_words(n: usize, clause: &[Lit]) -> Option<String> {
     let mut parts = Vec::new();
     for &l in clause {
-        let v = l.unsigned_abs() as usize;
-        if v == 0 || v > n * n {
+        let v = l.var().index();
+        if v >= n * n {
             return None;
         }
-        let (r, c) = ((v - 1) / n + 1, (v - 1) % n + 1);
-        parts.push(if l > 0 {
-            format!("star at (r{r},c{c})")
-        } else {
+        let (r, c) = (v / n + 1, v % n + 1);
+        parts.push(if l.sign() {
             format!("no star at (r{r},c{c})")
+        } else {
+            format!("star at (r{r},c{c})")
         });
     }
     Some(if parts.is_empty() { "contradiction".into() } else { parts.join(" or ") })
 }
 
 fn star_battle_puzzles() {
-    heading("Star Battle with basic CDCL");
+    heading("Star Battle with oxisat");
     let mut rows = Vec::new();
     let mut lemma_source = None;
     for (name, puzzle) in star_battle::instances() {
         let cnf = star_battle::encode(&puzzle);
-        let mut proof = Vec::new();
-        let mut drat = Drat::new(&mut proof, false);
-        let ((model, stats), secs) = timed(|| cdcl_basic::solve(&cnf, Some(&mut drat)));
-        drat.finish().expect("writing to memory");
-        let model = model.expect("bundled Star Battle are solvable");
-        let stars = star_battle::decode(&puzzle, &model);
+        let ((r, s, _), t) = timed(|| solve_with_proof(&cnf));
+        assert_eq!(r, SolveResult::Sat);
+        let stars = star_battle::decode(&puzzle, &encode::model_bools(&s));
         let check = star_battle::verify(&puzzle, &stars).map_or_else(|e| format!("FAILED: {e}"), |()| "OK".into());
         let solutions = star_battle::count_solutions(&puzzle, 2);
-        rows.push(vec![
+        assert_eq!(solutions, 1, "{name} must have a unique solution");
+        let mut row = vec![
             name.to_string(),
             format!("{}×{}", puzzle.size, puzzle.size),
             puzzle.stars.to_string(),
             format!("{} / {}", group(cnf.num_vars as u128), group(cnf.clauses.len() as u128)),
-            group(stats.decisions as u128),
-            group(stats.conflicts as u128),
-            check,
-            if solutions == 1 {
-                "unique".into()
-            } else {
-                format!("{solutions}+ solutions")
-            },
-            format!("{secs:.3}"),
-        ]);
-        let readable = readable_lemmas(puzzle.size, &proof).len();
+        ];
+        row.extend(stats_cells(s.stats()));
+        row.extend([check, "unique".into(), secs(t)]);
+        rows.push(row);
+        // The learnt clauses still known to the solver (none are deleted on instances this small).
+        let lemmas: Vec<Vec<Lit>> = s.learnt_clauses().map(<[Lit]>::to_vec).collect();
+        let readable = lemmas.iter().filter(|c| star_clause_in_words(puzzle.size, c).is_some()).count();
         if lemma_source.as_ref().is_none_or(|(_, _, _, _, best)| readable > *best) {
-            lemma_source = Some((name, puzzle, stars, proof, readable));
+            lemma_source = Some((name, puzzle, stars, lemmas, readable));
         }
     }
     print_table(
@@ -261,25 +293,25 @@ fn star_battle_puzzles() {
             "size",
             "stars",
             "vars / clauses",
-            "decisions",
             "conflicts",
+            "decisions",
+            "propagations",
             "rules check",
             "solutions",
             "time (s)",
         ],
         &rows,
     );
-    let Some((name, puzzle, stars, proof, _)) = lemma_source else { return };
+    let Some((name, puzzle, stars, lemmas, _)) = lemma_source else { return };
+    println!("\n{name}:\n");
+    episodes::code_block(&star_battle::render_instance(&puzzle));
+    println!();
+    episodes::code_block(&star_battle::render(&puzzle, &stars));
+    println!();
+    let readable: Vec<String> = lemmas.iter().filter_map(|c| star_clause_in_words(puzzle.size, c)).collect();
     println!(
-        "\n{name}:\n\n{}\n{}",
-        star_battle::render_instance(&puzzle),
-        star_battle::render(&puzzle, &stars)
-    );
-    let lemmas = parse_lemmas(&proof);
-    let readable = readable_lemmas(puzzle.size, &proof);
-    println!(
-        "{name}: {} learnt clauses, {} of them over star variables only (the others mention the\n\
-         counter variables of the cardinality encoding). The readable ones, in learning order:\n",
+        "{name}: {} learnt clauses in learnt_clauses(), {} of them over star variables only (the others mention the\n\
+         counter variables of the cardinality encoding). The readable ones, as learnt_clauses() lists them\n         (stored clauses, then learnt units):\n",
         lemmas.len(),
         readable.len()
     );
@@ -288,74 +320,41 @@ fn star_battle_puzzles() {
     }
 }
 
-/// The added clauses of a text DRAT proof.
-fn parse_lemmas(proof: &[u8]) -> Vec<Vec<i32>> {
-    String::from_utf8_lossy(proof)
-        .lines()
-        .filter(|l| !l.starts_with('d'))
-        .map(|l| l.split_whitespace().filter_map(|t| t.parse().ok()).take_while(|&x| x != 0).collect())
-        .collect()
-}
-
-/// The learnt clauses that mention only star variables, in words.
-fn readable_lemmas(n: usize, proof: &[u8]) -> Vec<String> {
-    parse_lemmas(proof).iter().filter_map(|c| star_clause_in_words(n, c)).collect()
-}
-
-fn peg_solitaire_starts() {
-    heading("Triangular peg solitaire (15 holes): which starting holes can end with one peg?");
-    let mut rows = Vec::new();
-    let mut first = None;
-    for start in 0..peg_solitaire::HOLES {
-        let inst = peg_solitaire::PegSolitaire { start, final_hole: None };
-        let cnf = peg_solitaire::encode(&inst);
-        let ((model, stats), secs) = timed(|| cdcl_basic::solve(&cnf, None));
-        let replay = match &model {
-            Some(m) => {
-                let moves = peg_solitaire::decode(&inst, m);
-                let ok = peg_solitaire::verify(&inst, &moves);
-                if first.is_none() && ok.is_ok() {
-                    first = Some((inst, moves));
-                }
-                ok.map_or_else(|e| format!("FAILED: {e}"), |()| "OK".into())
-            }
-            None => "-".into(),
-        };
-        rows.push(vec![
-            start.to_string(),
-            if model.is_some() { "yes".into() } else { "no".into() },
-            group(stats.decisions as u128),
-            group(stats.conflicts as u128),
-            replay,
-            format!("{secs:.3}"),
-        ]);
-    }
-    print_table(&["empty hole", "one peg left?", "decisions", "conflicts", "replay", "time (s)"], &rows);
-    let solvable = peg_solitaire::solvable_starts();
-    println!(
-        "\nSolvable starting holes (via solvers::solve): {:?}",
-        (0..peg_solitaire::HOLES).filter(|&h| solvable[h]).collect::<Vec<_>>()
+fn big_sudoku() {
+    heading("A 25×25 Sudoku");
+    let (name, puzzle) = sudoku::instances()
+        .into_iter()
+        .find(|(n, _)| n.starts_with("25x25"))
+        .expect("a 25×25 instance");
+    let cnf = sudoku::encode(&puzzle);
+    let ((r, s, _), t) = timed(|| solve_with_proof(&cnf));
+    assert_eq!(r, SolveResult::Sat);
+    let grid = sudoku::decode(&puzzle, &encode::model_bools(&s));
+    let check = sudoku::verify(&puzzle, &grid).map_or_else(|e| format!("FAILED: {e}"), |()| "OK".into());
+    let (unique, unique_secs) = timed(|| sudoku::count_solutions(&puzzle, 2) == 1);
+    let mut row = vec![
+        name.to_string(),
+        format!("{} / {}", group(cnf.num_vars as u128), group(cnf.clauses.len() as u128)),
+    ];
+    row.extend(stats_cells(s.stats()));
+    row.extend([
+        secs(t),
+        check,
+        if unique { "unique".into() } else { "not unique".into() },
+        secs(unique_secs),
+    ]);
+    print_table(
+        &[
+            "puzzle",
+            "vars / clauses",
+            "conflicts",
+            "decisions",
+            "propagations",
+            "time (s)",
+            "rules check",
+            "solutions",
+            "uniqueness check (s)",
+        ],
+        &[row],
     );
-    let mut rows = Vec::new();
-    for (name, inst) in peg_solitaire::instances() {
-        let cnf = peg_solitaire::encode(&inst);
-        let ((model, stats), secs) = timed(|| cdcl_basic::solve(&cnf, None));
-        let replay = model.as_ref().map_or("-".into(), |m| {
-            peg_solitaire::verify(&inst, &peg_solitaire::decode(&inst, m)).map_or_else(|e| format!("FAILED: {e}"), |()| "OK".into())
-        });
-        rows.push(vec![
-            name.to_string(),
-            inst.final_hole.map_or("any".into(), |h| h.to_string()),
-            if model.is_some() { "SAT".into() } else { "UNSAT".into() },
-            group(stats.conflicts as u128),
-            replay,
-            format!("{secs:.3}"),
-        ]);
-    }
-    println!();
-    print_table(&["instance", "last peg in", "result", "conflicts", "replay", "time (s)"], &rows);
-    if let Some((inst, moves)) = first {
-        println!("\nA solution from empty hole {}, replayed on the board:\n", inst.start);
-        println!("{}", peg_solitaire::render(&inst, &moves));
-    }
 }

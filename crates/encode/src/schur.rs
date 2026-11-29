@@ -5,7 +5,7 @@
 //! Known values: S(1)=1, S(2)=4, S(3)=13, S(4)=44 (Baumert 1965), S(5)=160
 //! (Heule 2017).
 //!
-//! Variable `var(i, c, k) = (i - 1)·k + c` means "number `i` has colour `c`".
+//! The literal `var(i, c, k)` of variable `(i - 1)·k + c - 1` (0-based; DIMACS `(i - 1)·k + c`) means "number `i` has colour `c`".
 //! The basic encoding is
 //!
 //! - every number gets at least one colour: `x(i,1) ∨ … ∨ x(i,k)`;
@@ -15,11 +15,12 @@
 //! colours, keeping any one of them still gives a sum-free colouring.
 
 use crate::cardinality::{AmoEncoding, at_most_one};
-use sat_core::Cnf;
+use crate::cnf::{CnfExt, cnf_with_vars};
+use oxisat::{Cnf, Lit, Var};
 
 /// "Number `i` has colour `c`" (both 1-based) with `k` colours.
-pub fn var(i: usize, c: usize, k: usize) -> i32 {
-    ((i - 1) * k + c) as i32
+pub fn var(i: usize, c: usize, k: usize) -> Lit {
+    Var(((i - 1) * k + c - 1) as u32).pos_lit()
 }
 
 /// How to break the symmetry that permutes the `k` colours.
@@ -44,8 +45,7 @@ pub struct SchurOptions {
     pub symmetry: Symmetry,
 }
 
-/// The canonical encoding used throughout the series (identical, clause by
-/// clause, to `prototype/gen.py`): at-least-one, sum-free clauses, and
+/// The canonical encoding used throughout the series: at-least-one, sum-free clauses, and
 /// `x(1,1)`.
 pub fn schur(n: usize, k: usize) -> Cnf {
     schur_with(
@@ -62,16 +62,16 @@ pub fn schur(n: usize, k: usize) -> Cnf {
 ///
 /// Clause order: at-least-one per number, then the sum-free clauses, then the
 /// symmetry-breaking clauses, then at-most-one. When `a = b` the clause
-/// `¬x(a,c) ∨ ¬x(a,c) ∨ ¬x(2a,c)` repeats a literal, exactly as `gen.py` does.
+/// `¬x(a,c) ∨ ¬x(a,c) ∨ ¬x(2a,c)` repeats a literal (oxisat removes the duplicate when the clause is added).
 pub fn schur_with(n: usize, k: usize, options: SchurOptions) -> Cnf {
-    let mut cnf = Cnf::new(n * k);
+    let mut cnf = cnf_with_vars(n * k);
     for i in 1..=n {
         cnf.add_clause((1..=k).map(|c| var(i, c, k)).collect::<Vec<_>>());
     }
     for a in 1..=n {
         for b in a..=n.saturating_sub(a) {
             for c in 1..=k {
-                cnf.add_clause([-var(a, c, k), -var(b, c, k), -var(a + b, c, k)]);
+                cnf.add_clause([!var(a, c, k), !var(b, c, k), !var(a + b, c, k)]);
             }
         }
     }
@@ -81,7 +81,7 @@ pub fn schur_with(n: usize, k: usize, options: SchurOptions) -> Cnf {
         Symmetry::ColourOrder => {
             for c in 2..=k {
                 for i in 1..=n {
-                    let mut clause = vec![-var(i, c, k)];
+                    let mut clause = vec![!var(i, c, k)];
                     clause.extend((1..i).map(|j| var(j, c - 1, k)));
                     cnf.add_clause(clause);
                 }
@@ -90,7 +90,7 @@ pub fn schur_with(n: usize, k: usize, options: SchurOptions) -> Cnf {
     }
     if let Some(encoding) = options.at_most_one {
         for i in 1..=n {
-            let lits: Vec<i32> = (1..=k).map(|c| var(i, c, k)).collect();
+            let lits: Vec<Lit> = (1..=k).map(|c| var(i, c, k)).collect();
             at_most_one(&mut cnf, &lits, encoding);
         }
     }
@@ -101,7 +101,7 @@ pub fn schur_with(n: usize, k: usize, options: SchurOptions) -> Cnf {
 /// `result[i - 1]` is the colour of `i`, in `1..=k`.
 pub fn decode(model: &[bool], n: usize, k: usize) -> Vec<usize> {
     (1..=n)
-        .map(|i| (1..=k).find(|&c| model[var(i, c, k) as usize - 1]).expect("model violates at-least-one"))
+        .map(|i| (1..=k).find(|&c| model[var(i, c, k).var().index()]).expect("model violates at-least-one"))
         .collect()
 }
 
@@ -180,7 +180,7 @@ pub fn brute_force(n: usize, k: usize) -> BruteForce {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sat_core::{brute_force_sat, count_models};
+    use crate::brute::{brute_force_sat, count_all_models as count_models};
 
     #[test]
     fn schur_two_is_four() {
@@ -190,6 +190,30 @@ mod tests {
         // The CNF agrees: n = 4 satisfiable, n = 5 not.
         assert!(brute_force_sat(&schur(4, 2)).is_some());
         assert!(brute_force_sat(&schur(5, 2)).is_none());
+    }
+
+    #[test]
+    fn schur_three_is_thirteen() {
+        assert!(brute_force(13, 3).valid > 0);
+        assert_eq!(brute_force(14, 3).valid, 0);
+        let m = crate::solve::solve(&schur(13, 3)).expect("1..13 is 3-colourable");
+        assert!(is_schur_colouring(&decode(&m, 13, 3), 3));
+        assert!(crate::solve::solve(&schur(14, 3)).is_none());
+    }
+
+    #[test]
+    fn schur_four_44_is_colourable() {
+        let cnf = schur(44, 4);
+        let m = crate::solve::solve(&cnf).expect("1..44 is 4-colourable");
+        assert!(oxisat::check_model(&cnf, &m).is_ok());
+        assert!(is_schur_colouring(&decode(&m, 44, 4), 4));
+    }
+
+    /// About 2.4 million conflicts (run with `cargo test --release -- --ignored`).
+    #[test]
+    #[ignore]
+    fn schur_four_45_is_not_colourable() {
+        assert!(crate::solve::solve(&schur(45, 4)).is_none());
     }
 
     #[test]

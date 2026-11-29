@@ -19,14 +19,16 @@
 mod parse;
 
 pub use parse::{Step, parse_proof};
-use sat_core::Cnf;
+mod sink;
+
+use oxisat::{Cnf, Lit};
+pub use sink::{MemoryProof, steps_to_binary, steps_to_text};
 use std::collections::HashMap;
 
-type Lit = usize; // variable v -> 2v (positive), 2v+1 (negative)
-
+/// The value of `l` under `value` (1 true, -1 false, 0 unassigned), indexed by variable.
 fn val(value: &[i8], l: Lit) -> i8 {
-    let v = value[l >> 1];
-    if l & 1 == 0 { v } else { -v }
+    let v = value[l.var().index()];
+    if l.sign() { -v } else { v }
 }
 
 /// The checker's answer.
@@ -61,6 +63,21 @@ pub fn check(cnf: &Cnf, proof: &[u8], ignore_deletions: bool) -> Verdict {
 
 /// Like [`check`], with counters.
 pub fn check_report(cnf: &Cnf, proof: &[u8], ignore_deletions: bool) -> Report {
+    match parse_proof(proof, cnf.num_vars) {
+        Ok(steps) => check_steps(cnf, &steps, ignore_deletions),
+        Err((step, reason)) => Report {
+            verdict: Verdict::NotVerified { step, reason },
+            steps: 0,
+            lemmas_checked: 0,
+            deletions_applied: 0,
+            deletions_ignored: 0,
+            propagations: 0,
+        },
+    }
+}
+
+/// Check already parsed proof steps (e.g. collected in memory by [`MemoryProof`]) against `cnf`.
+pub fn check_steps(cnf: &Cnf, steps: &[Step], ignore_deletions: bool) -> Report {
     let mut report = Report {
         verdict: Verdict::Verified,
         steps: 0,
@@ -69,26 +86,19 @@ pub fn check_report(cnf: &Cnf, proof: &[u8], ignore_deletions: bool) -> Report {
         deletions_ignored: 0,
         propagations: 0,
     };
-    let steps = match parse_proof(proof, cnf.num_vars) {
-        Ok(steps) => steps,
-        Err((step, reason)) => {
-            report.verdict = Verdict::NotVerified { step, reason };
-            return report;
-        }
-    };
     report.steps = steps.len();
     let mut ck = Checker::new(cnf.num_vars);
     for c in &cnf.clauses {
-        if c.iter().any(|&l| l == 0 || l.unsigned_abs() as usize > cnf.num_vars) {
-            report.verdict = not_verified(0, "the CNF has a literal outside 1..=num_vars");
+        if c.iter().any(|l| l.var().index() >= cnf.num_vars) {
+            report.verdict = not_verified(0, "the CNF has a variable beyond num_vars");
             return report;
         }
-        ck.add(c.iter().map(|&l| from_dimacs(l as i64)).collect());
+        ck.add(c.clone());
     }
     if !ck.inconsistent && ck.propagate() {
         ck.inconsistent = true;
     }
-    report.verdict = ck.run(&steps, ignore_deletions, &mut report);
+    report.verdict = ck.run(steps, ignore_deletions, &mut report);
     report.propagations = ck.propagations;
     report
 }
@@ -98,15 +108,6 @@ fn not_verified(step: usize, reason: &str) -> Verdict {
         step,
         reason: reason.to_string(),
     }
-}
-
-pub(crate) fn from_dimacs(l: i64) -> Lit {
-    (l.unsigned_abs() as usize - 1) * 2 + (l < 0) as usize
-}
-
-fn to_dimacs(l: Lit) -> i64 {
-    let v = (l >> 1) as i64 + 1;
-    if l & 1 == 0 { v } else { -v }
 }
 
 struct Checker {
@@ -155,7 +156,7 @@ impl Checker {
             }
             report.lemmas_checked += 1;
             if !self.is_rup(&step.lits) {
-                let dimacs: Vec<i64> = step.lits.iter().map(|&l| to_dimacs(l)).collect();
+                let dimacs: Vec<i32> = step.lits.iter().map(|l| l.to_dimacs()).collect();
                 return Verdict::NotVerified {
                     step: i,
                     reason: format!("lemma {dimacs:?} is not RUP"),
@@ -176,26 +177,26 @@ impl Checker {
     }
 
     fn assign(&mut self, l: Lit, reason: Option<usize>) {
-        self.value[l >> 1] = if l & 1 == 0 { 1 } else { -1 };
-        self.reason[l >> 1] = reason;
+        self.value[l.var().index()] = if l.sign() { -1 } else { 1 };
+        self.reason[l.var().index()] = reason;
         self.trail.push(l);
     }
 
     fn undo_until(&mut self, len: usize) {
         for &l in &self.trail[len..] {
-            self.value[l >> 1] = 0;
+            self.value[l.var().index()] = 0;
         }
         self.trail.truncate(len);
         self.qhead = len;
     }
 
-    /// Two-watched-literal propagation, as in the solvers (deleted clauses
+    /// Two-watched-literal propagation, as in oxisat (deleted clauses
     /// leave the watch lists lazily). Returns true on conflict.
     fn propagate(&mut self) -> bool {
         while self.qhead < self.trail.len() {
-            let false_lit = self.trail[self.qhead] ^ 1;
+            let false_lit = !self.trail[self.qhead];
             self.qhead += 1;
-            let mut ws = std::mem::take(&mut self.watches[false_lit]);
+            let mut ws = std::mem::take(&mut self.watches[false_lit.index()]);
             let mut i = 0;
             let mut conflict = false;
             while i < ws.len() {
@@ -217,7 +218,7 @@ impl Checker {
                 for k in 2..c.len() {
                     if val(&self.value, c[k]) != -1 {
                         c.swap(1, k);
-                        self.watches[c[1]].push(ci);
+                        self.watches[c[1].index()].push(ci);
                         ws.swap_remove(i);
                         moved = true;
                         break;
@@ -235,7 +236,7 @@ impl Checker {
                     break;
                 }
             }
-            self.watches[false_lit] = ws;
+            self.watches[false_lit.index()] = ws;
             if conflict {
                 return true;
             }
@@ -248,13 +249,21 @@ impl Checker {
         if self.inconsistent {
             return;
         }
+        // Duplicate literals are removed (oxisat and drat-trim do the same, and a
+        // deletion names the clause without them; a repeated watch would also break
+        // the two-watched-literal invariant). A tautology is always true: not stored.
+        c.sort_unstable();
+        c.dedup();
+        if c.windows(2).any(|w| w[0] == !w[1]) {
+            return;
+        }
         // Non-false literals first, so they become the watches.
         c.sort_by_key(|&l| val(&self.value, l) == -1);
         let non_false = c.iter().take_while(|&&l| val(&self.value, l) != -1).count();
         let ci = self.clauses.len();
         if c.len() >= 2 {
-            self.watches[c[0]].push(ci);
-            self.watches[c[1]].push(ci);
+            self.watches[c[0].index()].push(ci);
+            self.watches[c[1].index()].push(ci);
         }
         let mut key = c.clone();
         key.sort_unstable();
@@ -286,7 +295,7 @@ impl Checker {
                     conflict = true; // C is already satisfied
                     break;
                 }
-                0 => self.assign(l ^ 1, None),
+                0 => self.assign(!l, None),
                 _ => {}
             }
         }
@@ -307,7 +316,7 @@ impl Checker {
         let Some(ci) = ids.pop() else { return true };
         let is_reason = self.clauses[ci]
             .iter()
-            .any(|&l| val(&self.value, l) == 1 && self.reason[l >> 1] == Some(ci));
+            .any(|&l| val(&self.value, l) == 1 && self.reason[l.var().index()] == Some(ci));
         if is_reason {
             ids.push(ci);
             return false;
@@ -321,12 +330,7 @@ impl Checker {
 mod tests {
     use super::*;
 
-    fn cnf(num_vars: usize, clauses: &[&[i32]]) -> Cnf {
-        Cnf {
-            num_vars,
-            clauses: clauses.iter().map(|c| c.to_vec()).collect(),
-        }
-    }
+    use encode::cnf_from_dimacs as cnf;
 
     fn all_four() -> Cnf {
         cnf(2, &[&[1, 2], &[-1, 2], &[1, -2], &[-1, -2]])

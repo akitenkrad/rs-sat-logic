@@ -8,7 +8,7 @@
 //! `|P| + |N|` clauses by up to `|P|·|N|`.
 
 use crate::clause::{Clause, normalize, resolve};
-use sat_core::Cnf;
+use oxisat::{Cnf, Var};
 use std::collections::BTreeSet;
 
 /// Which variable to eliminate next.
@@ -33,7 +33,7 @@ pub enum DpOutcome {
 /// One elimination.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DpStep {
-    pub var: u32,
+    pub var: Var,
     /// Clauses containing `x` and `¬x` before the step.
     pub positive: usize,
     pub negative: usize,
@@ -96,12 +96,12 @@ pub fn davis_putnam(cnf: &Cnf, order: VarOrder, max_clauses: usize) -> DavisPutn
 }
 
 /// Partition into clauses with `x`, with `¬x`, and the rest.
-fn split(clauses: BTreeSet<Clause>, x: u32) -> (Vec<Clause>, Vec<Clause>, BTreeSet<Clause>) {
+fn split(clauses: BTreeSet<Clause>, x: Var) -> (Vec<Clause>, Vec<Clause>, BTreeSet<Clause>) {
     let (mut pos, mut neg, mut rest) = (Vec::new(), Vec::new(), BTreeSet::new());
     for c in clauses {
-        if c.contains(&(x as i32)) {
+        if c.contains(&x.pos_lit()) {
             pos.push(c);
-        } else if c.contains(&-(x as i32)) {
+        } else if c.contains(&x.neg_lit()) {
             neg.push(c);
         } else {
             rest.insert(c);
@@ -110,12 +110,12 @@ fn split(clauses: BTreeSet<Clause>, x: u32) -> (Vec<Clause>, Vec<Clause>, BTreeS
     (pos, neg, rest)
 }
 
-fn pick(clauses: &BTreeSet<Clause>, order: VarOrder) -> Option<u32> {
-    let mut counts: std::collections::BTreeMap<u32, (i64, i64)> = Default::default();
+fn pick(clauses: &BTreeSet<Clause>, order: VarOrder) -> Option<Var> {
+    let mut counts: std::collections::BTreeMap<Var, (i64, i64)> = Default::default();
     for c in clauses {
         for &l in c {
-            let e = counts.entry(l.unsigned_abs()).or_default();
-            if l > 0 { e.0 += 1 } else { e.1 += 1 }
+            let e = counts.entry(l.var()).or_default();
+            if l.sign() { e.1 += 1 } else { e.0 += 1 }
         }
     }
     match order {
@@ -127,7 +127,9 @@ fn pick(clauses: &BTreeSet<Clause>, order: VarOrder) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sat_core::brute_force_sat;
+    use encode::brute::brute_force_sat;
+    use encode::cnf_from_dimacs;
+    use oxisat::Lit;
 
     #[test]
     fn decides_small_cnfs_like_brute_force() {
@@ -138,8 +140,12 @@ mod tests {
         };
         let mut counts = [0, 0];
         for _ in 0..100 {
-            let clauses: Vec<Vec<i32>> = (0..20)
-                .map(|_| (0..3).map(|_| (next() % 6 + 1) * if next() % 2 == 0 { 1 } else { -1 }).collect())
+            let clauses: Vec<Vec<Lit>> = (0..20)
+                .map(|_| {
+                    (0..3)
+                        .map(|_| Lit::from_dimacs((next() % 6 + 1) * if next() % 2 == 0 { 1 } else { -1 }).unwrap())
+                        .collect()
+                })
                 .collect();
             let f = Cnf { num_vars: 6, clauses };
             let sat = brute_force_sat(&f).is_some();
@@ -156,16 +162,13 @@ mod tests {
     #[test]
     fn records_each_elimination() {
         // (x1 ∨ x2) ∧ (¬x1 ∨ x2) ∧ ¬x2: eliminating x1 leaves x2 ∧ ¬x2.
-        let f = Cnf {
-            num_vars: 2,
-            clauses: vec![vec![1, 2], vec![-1, 2], vec![-2]],
-        };
+        let f = cnf_from_dimacs(2, &[&[1, 2], &[-1, 2], &[-2]]);
         let run = davis_putnam(&f, VarOrder::Natural, 100);
         assert_eq!(run.outcome, DpOutcome::Unsatisfiable);
         assert_eq!(
             run.steps[0],
             DpStep {
-                var: 1,
+                var: Var(0),
                 positive: 1,
                 negative: 1,
                 resolvents: 1,

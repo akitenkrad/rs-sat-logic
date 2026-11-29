@@ -117,10 +117,50 @@ pub fn expected_solutions() -> Vec<Vec<Vec<bool>>> {
     ]
 }
 
+/// Puzzle 1 converted to CNF by hand, with A = x1 and B = x2:
+///
+/// - `A ↔ ¬B` is `(A ∨ B) ∧ (¬A ∨ ¬B)`;
+/// - `B ↔ (A ↔ B)` is `(¬B ∨ ¬A ∨ B) ∧ (¬B ∨ A ∨ ¬B) ∧ (B ∨ A ∨ B) ∧ (B ∨ ¬A ∨ ¬B)`; dropping the
+///   two tautologies and the repeated literals leaves `(A ∨ ¬B) ∧ (A ∨ B)`.
+///
+/// `A ∨ B` occurs twice; it is kept once.
+pub fn hand_cnf_puzzle1() -> oxisat::Cnf {
+    encode::cnf_from_dimacs(2, &[&[1, 2], &[-1, -2], &[1, -2]])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use encode::brute::all_assignments;
     use logic::models;
+
+    #[test]
+    fn hand_cnf_is_equivalent_to_puzzle_1() {
+        let f = puzzles()[0].formula();
+        let cnf = hand_cnf_puzzle1();
+        for m in all_assignments(2) {
+            let v = [("A".to_string(), m[0]), ("B".to_string(), m[1])].into_iter().collect();
+            assert_eq!(oxisat::check_model(&cnf, &m).is_ok(), f.eval(&v), "{m:?}");
+        }
+        assert_eq!(encode::solve(&cnf), Some(vec![true, false]));
+    }
+
+    #[test]
+    fn oxisat_finds_the_same_answers() {
+        for (puzzle, expected) in puzzles().iter().zip(expected_solutions()) {
+            let t = logic::tseitin(&puzzle.formula());
+            let vars = encode::first_vars(t.num_original);
+            let mut found: Vec<Vec<bool>> = encode::enumerate_models(&t.cnf, &vars, 10)
+                .iter()
+                .map(|m| {
+                    let v = t.valuation_from_model(m);
+                    puzzle.people.iter().map(|p| v[*p]).collect()
+                })
+                .collect();
+            found.sort();
+            assert_eq!(found, expected, "{}", puzzle.title);
+        }
+    }
 
     #[test]
     fn answers_match_hand_solutions() {

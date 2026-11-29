@@ -6,7 +6,7 @@
 //! containing ⊥, and by refutation completeness the input is satisfiable.
 
 use crate::clause::{Clause, clashes, clause_string, literal_name, normalize, resolve};
-use sat_core::Cnf;
+use oxisat::{Cnf, Var};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -45,7 +45,7 @@ pub struct Step {
     pub clause: Clause,
     /// `None` for input clauses; otherwise the two premises (indices into
     /// [`Saturation::steps`]) and the variable resolved on.
-    pub parents: Option<(usize, usize, u32)>,
+    pub parents: Option<(usize, usize, Var)>,
 }
 
 /// Counters for one round.
@@ -142,7 +142,7 @@ struct Run {
 
 impl Run {
     /// Store `clause` unless already present; returns whether it was new.
-    fn add(&mut self, clause: Clause, parents: Option<(usize, usize, u32)>) -> bool {
+    fn add(&mut self, clause: Clause, parents: Option<(usize, usize, Var)>) -> bool {
         if !self.seen.insert(clause.clone()) {
             return false;
         }
@@ -202,14 +202,14 @@ impl Proof {
     }
 
     /// A numbered derivation, one line per clause, literals named by `name`.
-    pub fn derivation(&self, name: &dyn Fn(i32) -> String) -> String {
+    pub fn derivation(&self, name: &dyn Fn(oxisat::Lit) -> String) -> String {
         let mut out = String::new();
         for (i, step) in self.lines.iter().enumerate() {
             let c = clause_string(&step.clause, name);
             match step.parents {
                 None => writeln!(out, "{:>3}. {c}    (input)", i + 1).unwrap(),
                 Some((a, b, x)) => {
-                    let x = name(x as i32);
+                    let x = name(x.pos_lit());
                     writeln!(out, "{:>3}. {c}    (from {} and {} on {x})", i + 1, a + 1, b + 1).unwrap()
                 }
             }
@@ -220,7 +220,7 @@ impl Proof {
     /// The refutation drawn as a tree with ⊥ at the root. Shared lemmas are
     /// drawn again where they are reused, which is what makes tree-like
     /// proofs larger than DAG-like ones.
-    pub fn tree(&self, name: &dyn Fn(i32) -> String) -> String {
+    pub fn tree(&self, name: &dyn Fn(oxisat::Lit) -> String) -> String {
         let mut out = String::new();
         self.draw(self.lines.len() - 1, "", "", name, &mut out);
         out
@@ -231,13 +231,13 @@ impl Proof {
         self.tree(&literal_name)
     }
 
-    fn draw(&self, i: usize, head: &str, tail: &str, name: &dyn Fn(i32) -> String, out: &mut String) {
+    fn draw(&self, i: usize, head: &str, tail: &str, name: &dyn Fn(oxisat::Lit) -> String, out: &mut String) {
         let step = &self.lines[i];
         let c = clause_string(&step.clause, name);
         match step.parents {
             None => writeln!(out, "{head}{c}").unwrap(),
             Some((a, b, x)) => {
-                writeln!(out, "{head}{c}    [on {}]", name(x as i32)).unwrap();
+                writeln!(out, "{head}{c}    [on {}]", name(x.pos_lit())).unwrap();
                 self.draw(a, &format!("{tail}├─ "), &format!("{tail}│  "), name, out);
                 self.draw(b, &format!("{tail}└─ "), &format!("{tail}   "), name, out);
             }
@@ -248,14 +248,9 @@ impl Proof {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sat_core::brute_force_sat;
-
-    fn cnf(num_vars: usize, clauses: &[&[i32]]) -> Cnf {
-        Cnf {
-            num_vars,
-            clauses: clauses.iter().map(|c| c.to_vec()).collect(),
-        }
-    }
+    use encode::brute::brute_force_sat;
+    use encode::cnf_from_dimacs as cnf;
+    use oxisat::Lit;
 
     /// Replay a proof: every derived line must be the resolvent of its premises.
     fn check_proof(input: &Cnf, proof: &Proof) {
@@ -304,8 +299,12 @@ mod tests {
         };
         let mut counts = [0, 0];
         for _ in 0..60 {
-            let clauses: Vec<Vec<i32>> = (0..26)
-                .map(|_| (0..3).map(|_| (next() % 5 + 1) * if next() % 2 == 0 { 1 } else { -1 }).collect())
+            let clauses: Vec<Vec<Lit>> = (0..26)
+                .map(|_| {
+                    (0..3)
+                        .map(|_| Lit::from_dimacs((next() % 5 + 1) * if next() % 2 == 0 { 1 } else { -1 }).unwrap())
+                        .collect()
+                })
                 .collect();
             let f = Cnf { num_vars: 5, clauses };
             let run = saturate(

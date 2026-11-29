@@ -10,8 +10,15 @@
 //! A hidden cell is **provably safe** iff `F ∧ m(cell)` is unsatisfiable, and
 //! **provably a mine** iff `F ∧ ¬m(cell)` is. That is entailment, `F ⊨ ¬m(cell)`,
 //! decided by refutation — the same question a player answers by reasoning.
+//!
+//! [`deduce`] asks these questions of one oxisat `Solver`, loaded once with
+//! `F`, as `solve_with(&[m(cell)])` and `solve_with(&[¬m(cell)])`: the
+//! assumption holds for that call only, so the clause set (and everything the
+//! solver has learnt from it) is reused for every cell.
+//! [`deduce_brute_force`] decides the same by enumerating mine placements.
 
-use sat_core::Cnf;
+use encode::CnfExt;
+use oxisat::{Cnf, Lit, SolveResult, Var};
 use std::fmt::Write as _;
 
 /// One square of the board.
@@ -89,7 +96,7 @@ impl Board {
         out
     }
 
-    /// Hidden squares in row-major order; the `i`-th has variable `i + 1`.
+    /// Hidden squares in row-major order; the `i`-th has variable `i` (0-based).
     pub fn hidden(&self) -> Vec<(usize, usize)> {
         (0..self.rows)
             .flat_map(|r| (0..self.cols).map(move |c| (r, c)))
@@ -97,21 +104,26 @@ impl Board {
             .collect()
     }
 
-    /// The variable of a hidden square, if it is hidden.
-    pub fn var(&self, r: usize, c: usize) -> Option<i32> {
-        self.hidden().iter().position(|&p| p == (r, c)).map(|i| i as i32 + 1)
+    /// The literal "`(r, c)` holds a mine", if the square is hidden.
+    pub fn var(&self, r: usize, c: usize) -> Option<Lit> {
+        self.hidden().iter().position(|&p| p == (r, c)).map(mine)
     }
 }
 
-/// The CNF of all revealed numbers. Variable `i + 1` is `board.hidden()[i]`.
+/// The literal "the `i`-th hidden square (in [`Board::hidden`] order) holds a mine".
+pub fn mine(i: usize) -> Lit {
+    Var(i as u32).pos_lit()
+}
+
+/// The CNF of all revealed numbers. Variable `i` is `board.hidden()[i]`.
 pub fn encode(board: &Board) -> Cnf {
     let hidden = board.hidden();
-    let mut cnf = Cnf::new(hidden.len());
-    let var = |p: (usize, usize)| hidden.iter().position(|&h| h == p).unwrap() as i32 + 1;
+    let mut cnf = encode::cnf_with_vars(hidden.len());
+    let var = |p: (usize, usize)| mine(hidden.iter().position(|&h| h == p).unwrap());
     for r in 0..board.rows {
         for c in 0..board.cols {
             let Cell::Revealed(k) = board.cell(r, c) else { continue };
-            let around: Vec<i32> = board
+            let around: Vec<Lit> = board
                 .neighbours(r, c)
                 .into_iter()
                 .filter(|&(nr, nc)| board.cell(nr, nc) == Cell::Hidden)
@@ -125,13 +137,13 @@ pub fn encode(board: &Board) -> Cnf {
 
 /// Exactly `k` of `lits` are true, by forbidding every too-large set of
 /// trues and every too-large set of falses.
-fn exactly_k(cnf: &mut Cnf, lits: &[i32], k: usize) {
+fn exactly_k(cnf: &mut Cnf, lits: &[Lit], k: usize) {
     if k > lits.len() {
-        cnf.add_clause(Vec::new()); // impossible: the board is inconsistent
+        cnf.add_clause([]); // impossible: the board is inconsistent
         return;
     }
     for subset in subsets(lits, k + 1) {
-        cnf.add_clause(subset.iter().map(|&x| -x).collect::<Vec<_>>());
+        cnf.add_clause(subset.iter().map(|&x| !x).collect::<Vec<_>>());
     }
     for subset in subsets(lits, lits.len() - k + 1) {
         cnf.add_clause(subset);
@@ -139,14 +151,14 @@ fn exactly_k(cnf: &mut Cnf, lits: &[i32], k: usize) {
 }
 
 /// All `size`-element subsets of `items`, in lexicographic order.
-fn subsets(items: &[i32], size: usize) -> Vec<Vec<i32>> {
+fn subsets<T: Copy>(items: &[T], size: usize) -> Vec<Vec<T>> {
     if size == 0 {
         return vec![vec![]];
     }
     if size > items.len() {
         return vec![];
     }
-    let mut with_first: Vec<Vec<i32>> = subsets(&items[1..], size - 1);
+    let mut with_first: Vec<Vec<T>> = subsets(&items[1..], size - 1);
     for s in &mut with_first {
         s.insert(0, items[0]);
     }
@@ -154,22 +166,66 @@ fn subsets(items: &[i32], size: usize) -> Vec<Vec<i32>> {
     with_first
 }
 
-/// Decide every hidden cell with a SAT solver: two calls per cell.
-pub fn deduce(board: &Board) -> Vec<Status> {
-    let base = encode(board);
-    (1..=board.hidden().len() as i32)
-        .map(|x| {
-            let can_be_mine = satisfiable_with(&base, x);
-            let can_be_safe = satisfiable_with(&base, -x);
-            status(can_be_mine, can_be_safe)
-        })
-        .collect()
+/// The result of [`deduce_counted`]: one status per hidden cell, and how
+/// many times the solver was called.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Deduction {
+    pub statuses: Vec<Status>,
+    /// Calls of `solve_with` (including the first, assumption-free one).
+    pub solve_calls: usize,
+    /// The calls that came back UNSAT, i.e. proved a cell safe or mined.
+    pub unsat_calls: usize,
 }
 
-fn satisfiable_with(base: &Cnf, lit: i32) -> bool {
-    let mut cnf = base.clone();
-    cnf.add_clause([lit]);
-    solvers::solve(&cnf).is_some()
+/// Decide every hidden cell with one oxisat solver (see [`deduce_counted`]).
+pub fn deduce(board: &Board) -> Vec<Status> {
+    deduce_counted(board).statuses
+}
+
+/// Decide every hidden cell with one oxisat `Solver`, loaded once with the
+/// board's clauses.
+///
+/// "Cell `i` is certainly safe" is `F ⊨ ¬m(i)`, decided by
+/// `solve_with(&[m(i)])` returning UNSAT; "certainly a mine" likewise with
+/// `solve_with(&[¬m(i)])`. Every SAT answer comes with a model, a mine
+/// placement that fits the board, and that model already shows for *every*
+/// cell one value it can take. So a question is asked only when no model
+/// seen so far answers it; at most `1 + 2h` calls for `h` hidden cells.
+///
+/// Panics if the board is inconsistent (no mine placement fits).
+pub fn deduce_counted(board: &Board) -> Deduction {
+    let h = board.hidden().len();
+    let mut solver = encode::solver_for(&encode(board));
+    let (mut can_be_mine, mut can_be_safe) = (vec![false; h], vec![false; h]);
+    let record = |model: &[bool], can_be_mine: &mut [bool], can_be_safe: &mut [bool]| {
+        for i in 0..h {
+            if model[i] { can_be_mine[i] = true } else { can_be_safe[i] = true }
+        }
+    };
+    let mut solve_calls = 1;
+    let mut unsat_calls = 0;
+    assert_eq!(solver.solve_with(&[]), SolveResult::Sat, "inconsistent board: no mine placement fits");
+    record(&encode::model_bools(&solver), &mut can_be_mine, &mut can_be_safe);
+    for i in 0..h {
+        for assume_mine in [true, false] {
+            let known = if assume_mine { can_be_mine[i] } else { can_be_safe[i] };
+            if known {
+                continue;
+            }
+            let lit = if assume_mine { mine(i) } else { !mine(i) };
+            solve_calls += 1;
+            match solver.solve_with(&[lit]) {
+                SolveResult::Sat => record(&encode::model_bools(&solver), &mut can_be_mine, &mut can_be_safe),
+                SolveResult::Unsat => unsat_calls += 1,
+            }
+        }
+    }
+    let statuses = (0..h).map(|i| status(can_be_mine[i], can_be_safe[i])).collect();
+    Deduction {
+        statuses,
+        solve_calls,
+        unsat_calls,
+    }
 }
 
 fn status(can_be_mine: bool, can_be_safe: bool) -> Status {
@@ -249,6 +305,27 @@ mod tests {
         assert_eq!(s, deduce_brute_force(&board));
         assert_eq!(s, [Status::Safe, Status::Unknown, Status::Mine, Status::Safe]);
         assert_eq!(render(&board, &s), "1 o #\n1 * o\n1 1 1\n");
+        let d = deduce_counted(&board);
+        assert_eq!(d.statuses, s);
+        // Three decided cells need one UNSAT call each; the open corner none.
+        assert_eq!(d.unsat_calls, 3);
+        assert!(d.solve_calls <= 1 + 2 * 4);
+    }
+
+    #[test]
+    fn deductions_are_entailments() {
+        // A cell is Safe/Mine exactly when the opposite assumption is UNSAT on
+        // a fresh solver too (no reuse of learnt clauses or models).
+        let board = Board::parse("# # # #\n1 2 2 1\n0 0 0 0").unwrap();
+        let cnf = encode(&board);
+        for (i, st) in deduce(&board).into_iter().enumerate() {
+            let mut with_mine = cnf.clone();
+            with_mine.add_unit(mine(i));
+            let mut with_safe = cnf.clone();
+            with_safe.add_unit(!mine(i));
+            let (m, s) = (encode::solve(&with_mine).is_some(), encode::solve(&with_safe).is_some());
+            assert_eq!(st, status(m, s), "cell {i}");
+        }
     }
 
     #[test]
@@ -265,6 +342,7 @@ mod tests {
         let items = [1, 2, 3, 4, 5];
         assert_eq!(subsets(&items, 2).len(), 10);
         assert_eq!(subsets(&items, 0), vec![Vec::<i32>::new()]);
+        assert_eq!(subsets(&items, 3)[0], vec![1, 2, 3]);
         assert!(subsets(&items, 6).is_empty());
     }
 

@@ -1,11 +1,14 @@
 //! Episode 2: semantics. Solve the knights-and-knaves puzzles by enumerating
-//! valuations, check the duality "valid iff the negation is unsatisfiable",
-//! and verify S(3) = 13 by trying all 3^n colourings.
+//! valuations and with oxisat, check the duality "valid iff the negation is
+//! unsatisfiable" both ways, and verify S(3) = 13 by trying all 3^n colourings.
 
 use encode::schur;
 use episodes::knights::puzzles;
 use episodes::{group, heading, print_table, timed};
-use logic::{Formula, all_valuations, iff, implies, is_satisfiable, is_valid, models, not, or, parse, var};
+use logic::{
+    Formula, all_valuations, iff, implies, is_satisfiable, is_satisfiable_sat, is_valid, is_valid_sat, models, not, or, parse, tseitin, var,
+};
+use oxisat::{SolveResult, Solver};
 
 fn main() {
     println!("# Episode 2: valuations, satisfiability and validity");
@@ -24,7 +27,7 @@ fn main() {
     let headers = ["A", "B", "A ↔ ¬B", "B ↔ (A ↔ B)", "puzzle"];
     print_table(&headers, &rows);
 
-    heading("Every puzzle solved by enumerating valuations");
+    heading("Every puzzle solved by enumerating valuations, and by oxisat");
     let mut rows = Vec::new();
     for (i, p) in puzzles().iter().enumerate() {
         let f = p.formula();
@@ -40,14 +43,18 @@ fn main() {
             n => format!("{n} solutions"),
         };
         let valuations = 1u64 << p.people.len();
+        let sat_models = oxisat_models(&f);
+        assert_eq!(sat_models, ms.len());
         rows.push(vec![
             format!("{}. {}", i + 1, p.title),
             valuations.to_string(),
             ms.len().to_string(),
+            sat_models.to_string(),
             answer,
         ]);
     }
-    print_table(&["puzzle", "valuations", "models", "answer"], &rows);
+    print_table(&["puzzle", "valuations", "models (enumeration)", "models (oxisat)", "answer"], &rows);
+    println!("\noxisat counts models by solving, adding a clause that forbids the model found, and solving again.");
 
     heading("Duality: φ is valid exactly when ¬φ is unsatisfiable");
     let examples: Vec<(&str, Formula)> = vec![
@@ -64,15 +71,29 @@ fn main() {
         let valid = is_valid(f);
         let neg_unsat = !is_satisfiable(&not(f.clone()));
         assert_eq!(valid, neg_unsat);
+        let neg_unsat_sat = !is_satisfiable_sat(&not(f.clone()));
+        assert_eq!(neg_unsat_sat, is_valid_sat(f));
+        assert_eq!(neg_unsat_sat, valid);
         rows.push(vec![
             name.to_string(),
             f.to_string(),
             yes_no(is_satisfiable(f)),
             yes_no(valid),
             yes_no(neg_unsat),
+            yes_no(neg_unsat_sat),
         ]);
     }
-    print_table(&["name", "φ", "φ satisfiable", "φ valid", "¬φ unsatisfiable"], &rows);
+    print_table(
+        &[
+            "name",
+            "φ",
+            "φ satisfiable",
+            "φ valid (truth table)",
+            "¬φ unsatisfiable (truth table)",
+            "¬φ UNSAT (oxisat)",
+        ],
+        &rows,
+    );
 
     heading("S(3) by brute force: all 3^n colourings of 1..n, nothing pruned");
     let mut rows = Vec::new();
@@ -108,6 +129,24 @@ fn main() {
         rate(),
         four / rate() / (365.25 * 24.0 * 3600.0)
     );
+}
+
+/// The number of models of `f`, counted with one oxisat solver: solve, block the
+/// model (on the original variables only), solve again.
+fn oxisat_models(f: &Formula) -> usize {
+    let t = tseitin(f);
+    let mut s = Solver::new();
+    encode::load(&mut s, &t.cnf);
+    let originals = encode::first_vars(t.num_original);
+    let mut count = 0;
+    while s.solve() == SolveResult::Sat {
+        count += 1;
+        let block = encode::solve::blocking_clause(&encode::model_bools(&s), &originals);
+        if block.is_empty() || !s.add_clause(&block) {
+            break;
+        }
+    }
+    count
 }
 
 /// Colourings per second of the brute force, measured on n = 14.

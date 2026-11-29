@@ -5,4 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-sat-core = { path = "../sat-core" }
+oxisat.workspace = true
+
+[dev-dependencies]
+encode.workspace = true
