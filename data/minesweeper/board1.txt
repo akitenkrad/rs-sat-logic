@@ -1,0 +1,9 @@
+; A 6x7 board made for this series: a mine layout was chosen by hand and the
+; board opened by a flood fill from row 3, column 4 (1-based).
+; '#' is a hidden square; a digit is a revealed square.
+# # 1 0 1 # #
+# # 1 0 1 2 #
+# 2 1 0 0 1 #
+# 1 0 1 1 2 #
+# 2 1 1 # # #
+# # # # # # #

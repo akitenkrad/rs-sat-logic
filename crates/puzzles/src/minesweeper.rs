@@ -1,1 +1,311 @@
-//! TODO
+//! Minesweeper deduction: which hidden cells are provably safe or mined?
+//!
+//! Variable `m(cell)` means "this hidden cell holds a mine". A revealed number
+//! `k` with hidden neighbours `N` says "exactly `k` of `N` are mines", which
+//! is encoded without auxiliary variables:
+//!
+//! - at most `k`: every `k + 1` cells of `N` contain a safe one;
+//! - at least `k`: every `|N| - k + 1` cells of `N` contain a mine.
+//!
+//! A hidden cell is **provably safe** iff `F ∧ m(cell)` is unsatisfiable, and
+//! **provably a mine** iff `F ∧ ¬m(cell)` is. That is entailment, `F ⊨ ¬m(cell)`,
+//! decided by refutation — the same question a player answers by reasoning.
+
+use sat_core::Cnf;
+use std::fmt::Write as _;
+
+/// One square of the board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cell {
+    Hidden,
+    /// A revealed square showing the number of adjacent mines.
+    Revealed(u8),
+}
+
+/// A board: `cells[r * cols + c]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Board {
+    pub rows: usize,
+    pub cols: usize,
+    pub cells: Vec<Cell>,
+}
+
+/// What can be concluded about a hidden cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Safe,
+    Mine,
+    /// Both are possible.
+    Unknown,
+}
+
+impl Board {
+    /// Parse rows of `#` (hidden) and digits `0`–`8` (revealed). Spaces are
+    /// ignored and `;` starts a comment.
+    pub fn parse(text: &str) -> Result<Board, String> {
+        let mut rows: Vec<Vec<Cell>> = Vec::new();
+        for line in text.lines() {
+            let line = line.split(';').next().unwrap();
+            let row: Vec<Cell> = line
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .map(|c| match c {
+                    '#' => Ok(Cell::Hidden),
+                    '0'..='8' => Ok(Cell::Revealed(c as u8 - b'0')),
+                    _ => Err(format!("unexpected character {c:?}")),
+                })
+                .collect::<Result<_, _>>()?;
+            if !row.is_empty() {
+                rows.push(row);
+            }
+        }
+        let cols = rows.first().map_or(0, Vec::len);
+        if rows.iter().any(|r| r.len() != cols) {
+            return Err("rows have different lengths".to_string());
+        }
+        Ok(Board {
+            rows: rows.len(),
+            cols,
+            cells: rows.concat(),
+        })
+    }
+
+    pub fn cell(&self, r: usize, c: usize) -> Cell {
+        self.cells[r * self.cols + c]
+    }
+
+    /// The up to eight squares around `(r, c)`.
+    pub fn neighbours(&self, r: usize, c: usize) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for dr in -1i64..=1 {
+            for dc in -1i64..=1 {
+                let (nr, nc) = (r as i64 + dr, c as i64 + dc);
+                let inside = nr >= 0 && nc >= 0 && nr < self.rows as i64 && nc < self.cols as i64;
+                if (dr, dc) != (0, 0) && inside {
+                    out.push((nr as usize, nc as usize));
+                }
+            }
+        }
+        out
+    }
+
+    /// Hidden squares in row-major order; the `i`-th has variable `i + 1`.
+    pub fn hidden(&self) -> Vec<(usize, usize)> {
+        (0..self.rows)
+            .flat_map(|r| (0..self.cols).map(move |c| (r, c)))
+            .filter(|&(r, c)| self.cell(r, c) == Cell::Hidden)
+            .collect()
+    }
+
+    /// The variable of a hidden square, if it is hidden.
+    pub fn var(&self, r: usize, c: usize) -> Option<i32> {
+        self.hidden().iter().position(|&p| p == (r, c)).map(|i| i as i32 + 1)
+    }
+}
+
+/// The CNF of all revealed numbers. Variable `i + 1` is `board.hidden()[i]`.
+pub fn encode(board: &Board) -> Cnf {
+    let hidden = board.hidden();
+    let mut cnf = Cnf::new(hidden.len());
+    let var = |p: (usize, usize)| hidden.iter().position(|&h| h == p).unwrap() as i32 + 1;
+    for r in 0..board.rows {
+        for c in 0..board.cols {
+            let Cell::Revealed(k) = board.cell(r, c) else { continue };
+            let around: Vec<i32> = board
+                .neighbours(r, c)
+                .into_iter()
+                .filter(|&(nr, nc)| board.cell(nr, nc) == Cell::Hidden)
+                .map(var)
+                .collect();
+            exactly_k(&mut cnf, &around, k as usize);
+        }
+    }
+    cnf
+}
+
+/// Exactly `k` of `lits` are true, by forbidding every too-large set of
+/// trues and every too-large set of falses.
+fn exactly_k(cnf: &mut Cnf, lits: &[i32], k: usize) {
+    if k > lits.len() {
+        cnf.add_clause(Vec::new()); // impossible: the board is inconsistent
+        return;
+    }
+    for subset in subsets(lits, k + 1) {
+        cnf.add_clause(subset.iter().map(|&x| -x).collect::<Vec<_>>());
+    }
+    for subset in subsets(lits, lits.len() - k + 1) {
+        cnf.add_clause(subset);
+    }
+}
+
+/// All `size`-element subsets of `items`, in lexicographic order.
+fn subsets(items: &[i32], size: usize) -> Vec<Vec<i32>> {
+    if size == 0 {
+        return vec![vec![]];
+    }
+    if size > items.len() {
+        return vec![];
+    }
+    let mut with_first: Vec<Vec<i32>> = subsets(&items[1..], size - 1);
+    for s in &mut with_first {
+        s.insert(0, items[0]);
+    }
+    with_first.extend(subsets(&items[1..], size));
+    with_first
+}
+
+/// Decide every hidden cell with a SAT solver: two calls per cell.
+pub fn deduce(board: &Board) -> Vec<Status> {
+    let base = encode(board);
+    (1..=board.hidden().len() as i32)
+        .map(|x| {
+            let can_be_mine = satisfiable_with(&base, x);
+            let can_be_safe = satisfiable_with(&base, -x);
+            status(can_be_mine, can_be_safe)
+        })
+        .collect()
+}
+
+fn satisfiable_with(base: &Cnf, lit: i32) -> bool {
+    let mut cnf = base.clone();
+    cnf.add_clause([lit]);
+    solvers::solve(&cnf).is_some()
+}
+
+fn status(can_be_mine: bool, can_be_safe: bool) -> Status {
+    match (can_be_mine, can_be_safe) {
+        (true, true) => Status::Unknown,
+        (true, false) => Status::Mine,
+        (false, true) => Status::Safe,
+        (false, false) => panic!("inconsistent board: no mine placement fits"),
+    }
+}
+
+/// Independent checker: do these mines (one flag per hidden cell, in
+/// `board.hidden()` order) agree with every revealed number?
+pub fn verify(board: &Board, mines: &[bool]) -> bool {
+    let hidden = board.hidden();
+    let is_mine = |p: (usize, usize)| hidden.iter().position(|&h| h == p).is_some_and(|i| mines[i]);
+    (0..board.rows).all(|r| {
+        (0..board.cols).all(|c| match board.cell(r, c) {
+            Cell::Hidden => true,
+            Cell::Revealed(k) => board.neighbours(r, c).into_iter().filter(|&p| is_mine(p)).count() == k as usize,
+        })
+    })
+}
+
+/// Decide every hidden cell by enumerating all `2^h` mine placements.
+pub fn deduce_brute_force(board: &Board) -> Vec<Status> {
+    let h = board.hidden().len();
+    assert!(h <= 24, "too many hidden cells to enumerate");
+    let (mut can_be_mine, mut can_be_safe) = (vec![false; h], vec![false; h]);
+    for bits in 0..1u64 << h {
+        let mines: Vec<bool> = (0..h).map(|i| bits >> i & 1 == 1).collect();
+        if verify(board, &mines) {
+            for i in 0..h {
+                if mines[i] { can_be_mine[i] = true } else { can_be_safe[i] = true }
+            }
+        }
+    }
+    (0..h).map(|i| status(can_be_mine[i], can_be_safe[i])).collect()
+}
+
+/// The board with conclusions: digits as given, `*` proven mine, `o` proven
+/// safe, `#` undecided.
+pub fn render(board: &Board, statuses: &[Status]) -> String {
+    let mut out = String::new();
+    let mut next = statuses.iter();
+    for r in 0..board.rows {
+        for c in 0..board.cols {
+            let ch = match board.cell(r, c) {
+                Cell::Revealed(k) => (b'0' + k) as char,
+                Cell::Hidden => match next.next().unwrap() {
+                    Status::Safe => 'o',
+                    Status::Mine => '*',
+                    Status::Unknown => '#',
+                },
+            };
+            write!(out, "{ch}{}", if c + 1 < board.cols { " " } else { "\n" }).unwrap();
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CORNER: &str = "
+        1 # #
+        1 # #
+        1 1 1";
+
+    #[test]
+    fn corner_board() {
+        // The bottom-left 1 sees only (1,1): it is the mine, so its other
+        // neighbours are safe. The top-right corner touches no number at all.
+        let board = Board::parse(CORNER).unwrap();
+        let s = deduce(&board);
+        assert_eq!(s, deduce_brute_force(&board));
+        assert_eq!(s, [Status::Safe, Status::Unknown, Status::Mine, Status::Safe]);
+        assert_eq!(render(&board, &s), "1 o #\n1 * o\n1 1 1\n");
+    }
+
+    #[test]
+    fn one_two_one_pattern() {
+        // Classic 1-2-1 against a wall: mines under the 1s, safe under the 2.
+        let board = Board::parse("# # #\n1 2 1\n0 0 0").unwrap();
+        let s = deduce(&board);
+        assert_eq!(s, [Status::Mine, Status::Safe, Status::Mine]);
+        assert_eq!(s, deduce_brute_force(&board));
+    }
+
+    #[test]
+    fn subsets_are_binomial() {
+        let items = [1, 2, 3, 4, 5];
+        assert_eq!(subsets(&items, 2).len(), 10);
+        assert_eq!(subsets(&items, 0), vec![Vec::<i32>::new()]);
+        assert!(subsets(&items, 6).is_empty());
+    }
+
+    /// Random boards built from a hidden mine layout (so they are consistent):
+    /// SAT deductions must equal brute-force enumeration.
+    #[test]
+    fn deductions_match_brute_force_on_random_boards() {
+        let mut state = 20_261_129u64;
+        let mut next = |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        let (mut decided, mut undecided) = (0, 0);
+        for _ in 0..40 {
+            let (rows, cols) = (4 + next(2) as usize, 5);
+            let mines: Vec<bool> = (0..rows * cols).map(|_| next(100) < 22).collect();
+            let cells = (0..rows * cols)
+                .map(|i| {
+                    let (r, c) = (i / cols, i % cols);
+                    // Reveal about half of the safe squares.
+                    if mines[i] || next(100) < 50 {
+                        return Cell::Hidden;
+                    }
+                    let board = Board {
+                        rows,
+                        cols,
+                        cells: vec![Cell::Hidden; rows * cols],
+                    };
+                    let k = board.neighbours(r, c).iter().filter(|&&(a, b)| mines[a * cols + b]).count();
+                    Cell::Revealed(k as u8)
+                })
+                .collect();
+            let board = Board { rows, cols, cells };
+            if board.hidden().len() > 18 {
+                continue;
+            }
+            let sat = deduce(&board);
+            assert_eq!(sat, deduce_brute_force(&board), "{board:?}");
+            decided += sat.iter().filter(|&&s| s != Status::Unknown).count();
+            undecided += sat.iter().filter(|&&s| s == Status::Unknown).count();
+        }
+        assert!(decided > 20 && undecided > 20, "{decided} decided, {undecided} undecided");
+    }
+}

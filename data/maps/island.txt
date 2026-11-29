@@ -1,0 +1,18 @@
+# A fictional island with twelve regions, made for this series.
+# Each line lists a region and some of its neighbours; borders are symmetric,
+# so each border needs to be listed only once.
+#
+# Centralia sits in the middle, ringed by five regions (an odd cycle), so the
+# map needs four colours. Five coastal regions surround the ring, and
+# Lakeshore is an enclave between Greywick and Highcrest.
+
+Centralia:  Aldmoor Brightfen Coldwater Duskvale Emberhill
+Aldmoor:    Brightfen Emberhill Farhaven Juniper
+Brightfen:  Coldwater Farhaven Greywick
+Coldwater:  Duskvale Greywick Highcrest
+Duskvale:   Emberhill Highcrest Ironcoast
+Emberhill:  Ironcoast Juniper
+Farhaven:   Greywick Juniper
+Greywick:   Highcrest Lakeshore
+Highcrest:  Ironcoast Lakeshore
+Ironcoast:  Juniper

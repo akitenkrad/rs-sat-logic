@@ -1,0 +1,4 @@
+; The 1-2-1 pattern against a revealed row.
+# # #
+1 2 1
+0 0 0
