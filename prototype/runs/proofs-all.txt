@@ -1,0 +1,24 @@
+schur-3-14 default solver: c time: 0.000 s s UNSATISFIABLE
+  size: 605 bytes (binary)
+  rup_check: c time: 0.001 s s VERIFIED 
+  drat-trim: c 82 of 95 lemmas in core using 1080 resolution steps c 0 RAT lemmas in core; 5 redundant literals in core lemmas s VERIFIED  wall 0.0 s
+schur-3-14 static solver: c time: 0.000 s s UNSATISFIABLE
+  size: 243 bytes (binary)
+  rup_check: c time: 0.000 s s VERIFIED 
+  drat-trim: c 43 of 45 lemmas in core using 670 resolution steps c 0 RAT lemmas in core; 1 redundant literals in core lemmas s VERIFIED  wall 0.0 s
+vdw-2-4-35 default solver: c time: 0.001 s s UNSATISFIABLE
+  size: 2149 bytes (binary)
+  rup_check: c time: 0.001 s s VERIFIED 
+  drat-trim: c 277 of 294 lemmas in core using 3636 resolution steps c 0 RAT lemmas in core; 26 redundant literals in core lemmas s VERIFIED  wall 0.0 s
+vdw-2-4-35 static solver: c time: 0.001 s s UNSATISFIABLE
+  size: 1773 bytes (binary)
+  rup_check: c time: 0.001 s s VERIFIED 
+  drat-trim: c 245 of 246 lemmas in core using 3428 resolution steps c 0 RAT lemmas in core; 22 redundant literals in core lemmas s VERIFIED  wall 0.0 s
+schur-4-45 default solver: c time: 11.047 s s UNSATISFIABLE
+  size: 32875999 bytes (binary)
+  rup_check: c time: 14.966 s s VERIFIED 
+  drat-trim: c 668585 of 771274 lemmas in core using 15908174 resolution steps c 0 RAT lemmas in core; 354639 redundant literals in core lemmas s VERIFIED  wall 11.0 s
+schur-4-45 static solver: c time: 5.047 s s UNSATISFIABLE
+  size: 22875995 bytes (binary)
+  rup_check: c time: 8.126 s s VERIFIED 
+  drat-trim: c 528553 of 585602 lemmas in core using 12617853 resolution steps c 0 RAT lemmas in core; 170710 redundant literals in core lemmas s VERIFIED  wall 6.5 s

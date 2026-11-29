@@ -1,0 +1,21 @@
+== cdcl text proof
+c conflicts: 771273
+c time: 10.839 s
+s UNSATISFIABLE
+== cdcl binary proof
+c conflicts: 771273
+c time: 10.668 s
+s UNSATISFIABLE
+-rw-r--r--@ 1 akitenkrad  wheel  32875999 Nov 29 08:47 proofs/s445.bdrat
+-rw-r--r--@ 1 akitenkrad  wheel  86526795 Nov 29 08:47 proofs/s445.drat
+== rup_check binary
+c parsed 1504170 proof steps in 0.19 s
+c lemmas checked: 771272
+c deletions applied: 732897 (ignored as top-level reasons: 0)
+c propagations: 48509794
+c time: 15.470 s
+s VERIFIED
+           522960896  maximum resident set size
+== drat-trim binary
+wall 11 s
+s VERIFIED

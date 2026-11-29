@@ -1,0 +1,15 @@
+== text proof
+c time: 16.441 s
+s VERIFIED
+== binary, ignore deletions
+c time: 379.001 s
+s VERIFIED
+           540884992  maximum resident set size
+== bogus lemma
+c lemma at step 0 is not RUP: [1]
+s NOT VERIFIED
+== truncated
+s NOT VERIFIED (no empty clause)
+== drop first 50000 lines
+c lemma at step 3445 is not RUP: [16, 106, 153, 91, 31, 75, 47, 112, 61, 13, 86, 97]
+s NOT VERIFIED

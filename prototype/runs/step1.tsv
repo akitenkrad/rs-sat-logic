@@ -1,0 +1,9 @@
+solver	cnf	result	wall_s	conflicts	decisions	model	last_progress
+dpll	schur-3-13	SAT	0.42	-	18	OK	
+dpll	schur-3-14	UNSAT	0.00	-	119		
+dpll	vdw-2-4-34	SAT	0.00	-	88	OK	
+dpll	vdw-2-4-35	UNSAT	0.01	-	281		
+dpll	ramsey-4-4-17	TIMEOUT(120s)	120.00	-	-		c progress: 110 s, decisions 3276800, depth 49, explored 8.202e-5
+dpll	schur-4-44	SAT	66.50	-	6688767	OK	
+dpll	schur-4-45	TIMEOUT(600s)	599.99	-	-		c progress: 590 s, decisions 56803328, depth 46, explored 3.401e-2
+dpll	ramsey-4-4-18	TIMEOUT(120s)	120.00	-	-		c progress: 110 s, decisions 2494464, depth 49, explored 2.658e-5
