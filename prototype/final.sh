@@ -1,7 +1,7 @@
 #!/bin/bash
 # Sequential (isolated) measurements after the parallel exploratory runs.
 cd "$(dirname "$0")"
-G=../goal/cnf; D=/Users/akitenkrad/Documents/workspace/rust/rs-oxisat/bench/drat-trim/drat-trim
+G=../goal/cnf; D=${DRAT_TRIM:?set DRAT_TRIM to the drat-trim binary}
 python3 bench.py runs/step4.tsv cdcl 'cdcl-static=cdcl::--no-vsids' > /dev/null
 printf 'full 0\nfull 1\nfull 2\nfull 3\nfull 4\nstatic 0 --no-vsids\nstatic-nophase 0 --no-vsids --no-phase\n' > runs/iso.cfg
 PAR=1 ./ablate2.sh runs/iso-445.tsv runs/iso.cfg

@@ -142,16 +142,18 @@ fn dpll_limits_give_up() {
     assert_eq!(explored, 0.25 + 0.125);
 }
 
-const OXISAT: &str = "/Users/akitenkrad/Documents/workspace/rust/rs-oxisat/target/release/oxisat";
+/// Path to the oxisat binary, taken from the `OXISAT` environment variable.
+fn oxisat_path() -> Option<String> {
+    std::env::var("OXISAT").ok().filter(|p| std::path::Path::new(p).exists())
+}
 
-/// oxisat's answer (exit code 10 = SAT, 20 = UNSAT), or `None` if it is not installed.
+/// oxisat's answer (exit code 10 = SAT, 20 = UNSAT), or `None` if `OXISAT`
+/// does not point to an oxisat binary.
 fn oxisat(cnf: &Cnf) -> Option<bool> {
     use std::io::Write;
     use std::process::{Command, Stdio};
-    if !std::path::Path::new(OXISAT).exists() {
-        return None;
-    }
-    let mut child = Command::new(OXISAT).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().ok()?;
+    let path = oxisat_path()?;
+    let mut child = Command::new(path).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().ok()?;
     child.stdin.take()?.write_all(sat_core::to_dimacs_string(cnf).as_bytes()).ok()?;
     match child.wait().ok()?.code() {
         Some(10) => Some(true),
@@ -161,7 +163,7 @@ fn oxisat(cnf: &Cnf) -> Option<bool> {
 }
 
 /// All four solvers give oxisat's answer, with valid models. Skipped (with a
-/// note) when oxisat is not installed.
+/// note) unless `OXISAT=/path/to/oxisat` is set.
 #[test]
 fn solvers_agree_with_oxisat() {
     use crate::instances::pigeonhole;
@@ -184,7 +186,7 @@ fn solvers_agree_with_oxisat() {
     let (mut sat, mut unsat) = (0, 0);
     for (name, cnf) in &cases {
         let Some(expected) = oxisat(cnf) else {
-            eprintln!("oxisat not found at {OXISAT}; skipping");
+            eprintln!("OXISAT is not set to an oxisat binary; skipping");
             return;
         };
         let (d, _, trace1) = dpll::solve_traced(cnf, &Limits::default());

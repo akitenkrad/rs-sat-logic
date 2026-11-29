@@ -11,8 +11,6 @@ use solvers::{Drat, cdcl, cdcl_basic};
 use std::path::Path;
 use std::process::Command;
 
-const DRAT_TRIM: &str = "/Users/akitenkrad/Documents/workspace/rust/rs-oxisat/bench/drat-trim/drat-trim";
-
 #[derive(Clone, Copy, Debug)]
 enum Solver {
     Basic,
@@ -75,17 +73,15 @@ fn instances() -> Vec<(&'static str, Cnf)> {
     ]
 }
 
-/// Run drat-trim if it is installed. Returns `None` when it is not.
+/// Run drat-trim if `DRAT_TRIM=/path/to/drat-trim` is set. Returns `None` when it is not.
 fn drat_trim(name: &str, cnf: &Cnf, proof: &[u8]) -> Option<bool> {
-    if !Path::new(DRAT_TRIM).exists() {
-        return None;
-    }
+    let drat_trim = std::env::var("DRAT_TRIM").ok().filter(|p| Path::new(p).exists())?;
     let dir = std::env::temp_dir().join(format!("rs-sat-logic-drat-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let (cnf_path, proof_path) = (dir.join(format!("{name}.cnf")), dir.join(format!("{name}.drat")));
     write_dimacs(cnf, &cnf_path).unwrap();
     std::fs::write(&proof_path, proof).unwrap();
-    let output = Command::new(DRAT_TRIM).arg(&cnf_path).arg(&proof_path).output().unwrap();
+    let output = Command::new(&drat_trim).arg(&cnf_path).arg(&proof_path).output().unwrap();
     std::fs::remove_file(&cnf_path).unwrap();
     std::fs::remove_file(&proof_path).unwrap();
     let text = String::from_utf8_lossy(&output.stdout);
