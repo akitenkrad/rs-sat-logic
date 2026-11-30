@@ -21,7 +21,7 @@
 
 use encode::cardinality::amo_pairwise;
 use encode::{AmoEncoding, CnfExt, SplitMix64, cnf_with_vars, exactly_one};
-use oxisat::{Cnf, Lit, Var};
+use oxisat::{Cnf, Lit, SolveResult, Var};
 
 /// One square of the grid.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -472,20 +472,27 @@ pub fn generate(layout: &Kakuro, seed: u64, max_tries: usize) -> Option<(Kakuro,
 /// in some solution of `inst`. One SAT call per square, except that every
 /// square differing in a solution found along the way is ambiguous too.
 ///
+/// The calls go to one solver, loaded once, as `solve_with(&[¬x(i, values[i])])`.
+/// The queries are independent, so the decision heuristic is reset before
+/// each (`reset_heuristic`): the activities left by one query would steer the
+/// next; the learnt clauses, all implied by the clauses, are kept.
+///
 /// The result is the exact set of ambiguous squares, so it does not depend
 /// on which solutions the solver happens to find.
 pub fn ambiguous_squares(inst: &Kakuro, values: &[u8]) -> Vec<usize> {
     let cnf = encode(inst);
     let white = white_index(inst);
+    let mut solver = encode::solver_for(&cnf);
     let mut ambiguous = vec![false; values.len()];
     for (i, k) in white.iter().enumerate() {
         let Some(k) = *k else { continue };
         if ambiguous[i] {
             continue;
         }
-        let mut probe = cnf.clone();
-        probe.add_unit(!var(k, values[i] as usize));
-        if let Some(model) = encode::solve(&probe) {
+        solver.reset_heuristic();
+        if solver.solve_with(&[!var(k, values[i] as usize)]) == SolveResult::Sat {
+            let model = encode::model_bools(&solver);
+            assert!(oxisat::check_model(&cnf, &model).is_ok(), "oxisat returned a non-model");
             let other = decode(inst, &model);
             for j in 0..values.len() {
                 ambiguous[j] |= other.values[j] != values[j];
@@ -578,6 +585,49 @@ mod tests {
         }
     }
 
+    /// The former [`ambiguous_squares`]: a new solver (a copy of the CNF with a
+    /// unit clause) for every query.
+    fn ambiguous_squares_fresh(inst: &Kakuro, values: &[u8]) -> Vec<usize> {
+        let cnf = encode(inst);
+        let white = white_index(inst);
+        let mut ambiguous = vec![false; values.len()];
+        for (i, k) in white.iter().enumerate() {
+            let Some(k) = *k else { continue };
+            if ambiguous[i] {
+                continue;
+            }
+            let mut probe = cnf.clone();
+            probe.add_unit(!var(k, values[i] as usize));
+            if let Some(model) = encode::solve(&probe) {
+                let other = decode(inst, &model);
+                for j in 0..values.len() {
+                    ambiguous[j] |= other.values[j] != values[j];
+                }
+            }
+        }
+        (0..values.len()).filter(|&i| ambiguous[i]).collect()
+    }
+
+    #[test]
+    fn one_solver_finds_the_same_ambiguous_squares_as_fresh_solvers() {
+        let layouts = layouts();
+        for (name, text) in &layouts {
+            let layout = parse_layout(text).unwrap();
+            let segments = white_segments(&layout);
+            let peers = peers(&layout, &segments);
+            let mut rng = SplitMix64::new(7);
+            for _ in 0..if *name == "10x10" { 3 } else { 10 } {
+                let values = random_digits(&layout, &peers, &mut rng);
+                let puzzle = with_sums(&layout, &segments, &values);
+                assert_eq!(ambiguous_squares(&puzzle, &values), ambiguous_squares_fresh(&puzzle, &values), "{name}");
+            }
+        }
+        for (name, inst) in instances() {
+            let values = solve(&inst).unwrap().values;
+            assert!(ambiguous_squares(&inst, &values).is_empty(), "{name}");
+        }
+    }
+
     #[test]
     fn bundled_instances_are_unique_and_verify() {
         for (name, inst) in instances() {
@@ -590,7 +640,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "regenerates every bundled file; the 10x10 recipe takes more than 10 min with oxisat"]
+    #[ignore = "regenerates every bundled file; takes about 4 min with oxisat"]
     fn bundled_files_match_their_recipes() {
         let all = instances();
         let layouts = layouts();

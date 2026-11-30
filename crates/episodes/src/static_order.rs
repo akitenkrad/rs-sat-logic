@@ -64,6 +64,11 @@ impl BranchHeuristic for StaticOrder {
     fn rebuild(&mut self, _assigns: &[LBool], _decision: &[bool]) {
         self.next = 0;
     }
+
+    /// The order learns nothing, so a new solver's state is just the scan from 0.
+    fn reset(&mut self, _assigns: &[LBool], _decision: &[bool], _seed: &mut f64) {
+        self.next = 0;
+    }
 }
 
 #[cfg(test)]

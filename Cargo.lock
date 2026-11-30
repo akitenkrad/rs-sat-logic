@@ -31,8 +31,8 @@ dependencies = [
 
 [[package]]
 name = "oxisat"
-version = "0.1.0"
-source = "git+https://github.com/akitenkrad/rs-oxisat?rev=7797c63c9af77ad6cde4fa8e5ea543599ed73705#7797c63c9af77ad6cde4fa8e5ea543599ed73705"
+version = "0.2.0"
+source = "git+https://github.com/akitenkrad/rs-oxisat?rev=2897021353d76375b5b5dbf41cf5141623d63415#2897021353d76375b5b5dbf41cf5141623d63415"
 
 [[package]]
 name = "proof"

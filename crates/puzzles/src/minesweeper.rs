@@ -191,6 +191,8 @@ pub fn deduce(board: &Board) -> Vec<Status> {
 /// placement that fits the board, and that model already shows for *every*
 /// cell one value it can take. So a question is asked only when no model
 /// seen so far answers it; at most `1 + 2h` calls for `h` hidden cells.
+/// The questions are independent, so the decision heuristic is reset before
+/// each (`reset_heuristic`); the learnt clauses are kept.
 ///
 /// Panics if the board is inconsistent (no mine placement fits).
 pub fn deduce_counted(board: &Board) -> Deduction {
@@ -214,6 +216,8 @@ pub fn deduce_counted(board: &Board) -> Deduction {
             }
             let lit = if assume_mine { mine(i) } else { !mine(i) };
             solve_calls += 1;
+            // Independent questions: forget the activities left by the previous one.
+            solver.reset_heuristic();
             match solver.solve_with(&[lit]) {
                 SolveResult::Sat => record(&encode::model_bools(&solver), &mut can_be_mine, &mut can_be_safe),
                 SolveResult::Unsat => unsat_calls += 1,

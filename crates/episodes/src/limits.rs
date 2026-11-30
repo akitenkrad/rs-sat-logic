@@ -1,24 +1,23 @@
 //! Running oxisat under a limit, and a tiny command-line parser.
 //!
-//! oxisat's `Solver` has no conflict or time budget. The decision heuristic,
-//! however, is a type parameter, and the solver asks it for the next decision
-//! variable; answering "none left" ends the search with `Sat`. [`Budgeted`]
-//! wraps any [`BranchHeuristic`], forwards every call to it unchanged (so the
-//! search is exactly that of the wrapped heuristic), counts conflicts, and
-//! once the budget is spent answers "none left". The caller then sees that the
-//! budget was exhausted and reports the run as aborted instead of SAT.
+//! oxisat's [`Solver::solve_limited`] is `solve_with` under a conflict budget
+//! ([`Solver::set_conflict_budget`]) and an interrupt flag that another thread
+//! can raise ([`Solver::interrupt_handle`]); it returns `None` when a limit
+//! stopped the search. [`solve_within`] sets the conflict budget, and for a
+//! time limit starts a timer thread that raises the flag when the time is up.
+//! Without a budget the search is exactly that of `solve`. As in MiniSat, the
+//! limits are checked before each decision and after each restart, so a run
+//! stopped by the conflict budget may have made a few conflicts more than the
+//! budget.
 //!
 //! [`run_with_timeout`] covers computations that cannot be interrupted at all,
 //! such as `oxisat::reference::solve`: it runs them on a separate thread and
 //! stops waiting after the time limit. The thread is left running; binaries
 //! end with [`finish`], which exits the process.
 
-use oxisat::branch::PickContext;
 use oxisat::{
-    ActivityReduction, BranchHeuristic, Cnf, LBool, Luby, ReductionPolicy, RestartPolicy, SolveResult, Solver, SolverOptions, Stats, Var, Vsids,
-    check_model,
+    ActivityReduction, BranchHeuristic, Cnf, Luby, ReductionPolicy, RestartPolicy, SolveResult, Solver, SolverOptions, Stats, Vsids, check_model,
 };
-use std::cell::Cell;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -50,91 +49,31 @@ impl Budget {
     }
 }
 
-thread_local! {
-    /// The budget handed to the next `Budgeted::from_options` on this thread.
-    static NEXT_BUDGET: Cell<Budget> = const { Cell::new(Budget::UNLIMITED) };
-}
-
-/// A [`BranchHeuristic`] that behaves exactly like `B` until a budget is spent,
-/// then reports that no decision variable is left.
-#[derive(Clone, Debug)]
-pub struct Budgeted<B> {
-    inner: B,
-    budget: Budget,
-    start: Option<Instant>,
-    conflicts: u64,
-    exhausted: bool,
-}
-
-impl<B> Budgeted<B> {
-    /// The wrapped heuristic.
-    pub fn inner(&self) -> &B {
-        &self.inner
-    }
-
-    /// Whether the budget ran out (the last `Sat` answer is then not a model).
-    pub fn exhausted(&self) -> bool {
-        self.exhausted
-    }
-}
-
-impl<B: BranchHeuristic> BranchHeuristic for Budgeted<B> {
-    fn from_options(opts: &SolverOptions) -> Self {
-        Budgeted {
-            inner: B::from_options(opts),
-            budget: NEXT_BUDGET.get(),
-            start: None,
-            conflicts: 0,
-            exhausted: false,
+/// Solve the solver's clauses within `budget`: `Some(result)`, or `None` if
+/// the budget ran out first. The conflict budget counts from the start of this
+/// call; the time limit is a timer thread that raises the solver's interrupt
+/// flag. The solver is left without a budget and with the flag lowered.
+pub fn solve_within<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(s: &mut Solver<B, R, D>, budget: Budget) -> Option<SolveResult> {
+    s.set_conflict_budget(budget.conflicts);
+    let result = match budget.seconds {
+        None => s.solve_limited(&[]),
+        Some(seconds) => {
+            let handle = s.interrupt_handle();
+            let (done, stop) = mpsc::channel::<()>();
+            let timer = std::thread::spawn(move || {
+                if stop.recv_timeout(Duration::from_secs_f64(seconds)) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    handle.interrupt();
+                }
+            });
+            let result = s.solve_limited(&[]);
+            let _ = done.send(());
+            timer.join().expect("the timer thread panicked");
+            s.clear_interrupt();
+            result
         }
-    }
-
-    fn new_var(&mut self, v: Var, decision: bool, seed: &mut f64) {
-        self.inner.new_var(v, decision, seed);
-    }
-
-    fn bump(&mut self, v: Var) {
-        self.inner.bump(v);
-    }
-
-    fn conflict_done(&mut self, assigns: &[LBool]) {
-        self.inner.conflict_done(assigns);
-        self.conflicts += 1;
-        if self.budget.conflicts.is_some_and(|max| self.conflicts >= max) {
-            self.exhausted = true;
-        }
-        if self.conflicts.is_multiple_of(256)
-            && let (Some(max), Some(start)) = (self.budget.seconds, self.start)
-            && start.elapsed().as_secs_f64() >= max
-        {
-            self.exhausted = true;
-        }
-    }
-
-    fn unassign(&mut self, v: Var, decision: &[bool]) {
-        self.inner.unassign(v, decision);
-    }
-
-    fn pick(&mut self, ctx: PickContext<'_>) -> Option<Var> {
-        self.start.get_or_insert_with(Instant::now);
-        if self.exhausted {
-            return None;
-        }
-        self.inner.pick(ctx)
-    }
-
-    fn rebuild(&mut self, assigns: &[LBool], decision: &[bool]) {
-        self.inner.rebuild(assigns, decision);
-    }
-}
-
-/// A solver with the components `B`, `R`, `D` (the heuristic wrapped in
-/// [`Budgeted`]) that stops after `budget`.
-pub fn budgeted_solver<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(opts: SolverOptions, budget: Budget) -> Solver<Budgeted<B>, R, D> {
-    NEXT_BUDGET.set(budget);
-    let s = Solver::<Budgeted<B>, R, D>::with_components(opts);
-    NEXT_BUDGET.set(Budget::UNLIMITED);
-    s
+    };
+    s.budget_off();
+    result
 }
 
 /// The answer of a limited run.
@@ -169,15 +108,20 @@ pub struct Run {
     pub secs: f64,
 }
 
-/// Solve the solver's current clauses (already loaded) and classify the answer.
-pub fn finish_run<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(s: &mut Solver<Budgeted<B>, R, D>, cnf: &Cnf, start: Instant) -> Run {
-    let result = s.solve();
+/// Solve `cnf` with the components `B`, `R`, `D` and `opts`, within `budget`.
+/// The time includes loading the clauses; the time limit counts from the start
+/// of the search.
+pub fn run_with<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(cnf: &Cnf, opts: SolverOptions, budget: Budget) -> Run {
+    let start = Instant::now();
+    let mut s = Solver::<B, R, D>::with_components(opts);
+    encode::load(&mut s, cnf);
+    let result = solve_within(&mut s, budget);
     let secs = start.elapsed().as_secs_f64();
     let outcome = match result {
-        _ if s.branch_heuristic().exhausted() => Outcome::Aborted,
-        SolveResult::Unsat => Outcome::Unsat,
-        SolveResult::Sat => {
-            let m = encode::model_bools(s);
+        None => Outcome::Aborted,
+        Some(SolveResult::Unsat) => Outcome::Unsat,
+        Some(SolveResult::Sat) => {
+            let m = encode::model_bools(&s);
             assert!(check_model(cnf, &m).is_ok(), "oxisat returned a non-model");
             Outcome::Sat(m)
         }
@@ -187,15 +131,6 @@ pub fn finish_run<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(s: &
         stats: *s.stats(),
         secs,
     }
-}
-
-/// Solve `cnf` with the components `B`, `R`, `D` and `opts`, within `budget`.
-/// The time includes loading the clauses.
-pub fn run_with<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(cnf: &Cnf, opts: SolverOptions, budget: Budget) -> Run {
-    let start = Instant::now();
-    let mut s = budgeted_solver::<B, R, D>(opts, budget);
-    encode::load(&mut s, cnf);
-    finish_run(&mut s, cnf, start)
 }
 
 /// [`run_with`] with MiniSat's components (VSIDS, Luby restarts, activity-based reduction).
@@ -290,11 +225,32 @@ mod tests {
         let cnf = schur::schur(45, 4);
         let run = run_default(&cnf, SolverOptions::default(), Budget::conflicts(500));
         assert_eq!(run.outcome, Outcome::Aborted);
-        assert_eq!(run.stats.conflicts, 500);
+        // Checked before decisions and at restarts: a few conflicts over the budget at most.
+        assert!((500..520).contains(&run.stats.conflicts), "{}", run.stats.conflicts);
     }
 
     #[test]
-    fn the_wrapper_does_not_change_the_search() {
+    fn time_limit_stops_the_search_and_the_solver_goes_on() {
+        let cnf = schur::schur(45, 4);
+        let start = Instant::now();
+        let run = run_default(&cnf, SolverOptions::default(), Budget::seconds(0.2));
+        assert_eq!(run.outcome, Outcome::Aborted);
+        assert!(start.elapsed().as_secs_f64() < 2.0);
+        assert!(run.stats.conflicts > 0);
+        // The solver is left with no budget and the interrupt flag lowered.
+        let mut s = encode::solver_for(&cnf);
+        let budget = Budget {
+            conflicts: Some(1_000_000_000),
+            seconds: Some(0.1),
+        };
+        assert_eq!(solve_within(&mut s, budget), None);
+        assert_eq!(s.conflict_budget(), None);
+        assert!(!s.interrupt_handle().is_interrupted());
+        assert!(s.okay());
+    }
+
+    #[test]
+    fn no_budget_does_not_change_the_search() {
         let cnf = schur::schur(14, 3);
         let wrapped = run_default(&cnf, SolverOptions::default(), Budget::UNLIMITED);
         let mut plain = encode::solver_for(&cnf);
