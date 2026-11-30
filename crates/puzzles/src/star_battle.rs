@@ -466,8 +466,8 @@ mod tests {
     ///
     /// [`make_unique`] reshapes the regions around whichever second solution
     /// the solver returns, so the generated maps depend on the solver. The
-    /// bundled files were made with an earlier solver; with oxisat the same
-    /// recipes give different (still unique) maps.
+    /// bundled files were generated with oxisat; a change of solver (or
+    /// solver version) can break `bundled_files_match_their_recipes`.
     const RECIPES: [(&str, usize, usize, u64); 3] = [("6x6-1star-01", 6, 1, 61), ("8x8-1star-01", 8, 1, 81), ("10x10-2star-01", 10, 2, 102)];
 
     #[test]
@@ -516,14 +516,11 @@ mod tests {
     }
 
     #[test]
-    fn recipes_generate_unique_puzzles() {
+    fn bundled_files_match_their_recipes() {
+        let all = instances();
         for (name, n, k, seed) in RECIPES {
             let (generated, _) = generate(n, k, seed, 1000).expect("generated");
-            assert_eq!(parse(&to_text(&generated)).unwrap(), generated, "{name}");
-            let sols = solutions(&generated, 2);
-            assert_eq!(sols.len(), 1, "{name} must be unique");
-            verify(&generated, &sols[0]).unwrap();
-            assert_eq!(generate(n, k, seed, 1000).unwrap().0, generated, "{name}: deterministic");
+            assert_eq!(&generated, &all.iter().find(|(m, _)| *m == name).unwrap().1, "{name}");
         }
     }
 }
