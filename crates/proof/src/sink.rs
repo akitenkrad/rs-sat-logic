@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex};
 /// let a = s.new_var();
 /// s.add_clause(&[a.pos_lit()]);
 /// s.add_clause(&[a.neg_lit()]);
+/// assert!(!s.simplify());
 /// assert_eq!(s.solve(), SolveResult::Unsat);
 /// assert!(proof.steps().last().unwrap().lits.is_empty()); // the empty clause
 /// ```

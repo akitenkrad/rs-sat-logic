@@ -3,15 +3,22 @@
 
 use oxisat::{BranchHeuristic, Cnf, Lit, ReductionPolicy, RestartPolicy, SolveResult, Solver, Var, check_model};
 
-/// Create the formula's variables in `solver` and add its clauses.
+/// Create the formula's variables in `solver`, add its clauses, and simplify.
 ///
-/// Returns `false` if the clauses are already found UNSAT at level 0 (the
-/// remaining clauses are then not added; `solve` will report UNSAT).
+/// Like the oxisat CLI and MiniSat's `Main.cc`, this calls `simplify()` once
+/// immediately after loading. Without that call, search statistics and proofs
+/// do not match the CLI.
+///
+/// Returns `false` if any `add_clause` call or `simplify()` finds the formula
+/// UNSAT at level 0 (after a failed `add_clause`, the remaining clauses are not
+/// added; `solve` will report UNSAT).
 pub fn load<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(solver: &mut Solver<B, R, D>, cnf: &Cnf) -> bool {
     while solver.num_vars() < cnf.num_vars {
         solver.new_var();
     }
-    cnf.clauses.iter().all(|c| solver.add_clause(c))
+    let clauses_added = cnf.clauses.iter().all(|c| solver.add_clause(c));
+    let simplified = solver.simplify();
+    clauses_added && simplified
 }
 
 /// A default (MiniSat 2.2) solver loaded with `cnf`.
@@ -98,5 +105,20 @@ mod tests {
         assert_eq!(count_models(&unsat, &first_vars(1), 10), 0);
         assert!(solve(&unsat).is_none());
         assert!(is_sat(&f));
+    }
+
+    #[test]
+    fn load_simplifies_after_adding_every_clause() {
+        // The later unit x1 satisfies the previously stored clause x1 ∨ x2.
+        // MiniSat's simplify removes that clause at level 0.
+        let f = cnf_from_dimacs(2, &[&[1, 2], &[1]]);
+        let mut s = Solver::new();
+        assert!(load(&mut s, &f));
+        assert_eq!(s.num_clauses(), 0);
+
+        let unsat = cnf_from_dimacs(1, &[&[1], &[-1]]);
+        let mut s = Solver::new();
+        assert!(!load(&mut s, &unsat));
+        assert_eq!(s.solve(), SolveResult::Unsat);
     }
 }

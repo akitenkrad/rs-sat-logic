@@ -14,6 +14,7 @@
 //! let (a, b) = (s.new_var(), s.new_var());
 //! s.add_clause(&[a.pos_lit(), b.pos_lit()]);
 //! s.add_clause(&[a.neg_lit()]);
+//! assert!(s.simplify());
 //! assert_eq!(s.solve(), SolveResult::Sat);
 //! ```
 //!
@@ -98,6 +99,7 @@ mod tests {
         let mut s = oxisat::Solver::<StaticOrder, Luby, ActivityReduction>::with_components(SolverOptions::default());
         let vs: Vec<Var> = (0..5).map(|_| s.new_var()).collect();
         s.add_clause(&[vs[3].pos_lit(), vs[4].pos_lit()]);
+        assert!(s.simplify());
         assert_eq!(s.solve(), SolveResult::Sat);
         // Variables 0, 1, 2, 3 are decided false in this order (MiniSat's default
         // polarity), which propagates 4; the final call that finds no variable left
