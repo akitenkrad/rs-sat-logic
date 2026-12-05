@@ -37,6 +37,30 @@ fn reference_dpll_agrees_with_the_solver() {
     }
 }
 
+/// Episode 7, Theorem 2: the UNSAT DPLL tree for S(2), n=5 yields a
+/// tree-like resolution refutation with nine resolution steps.
+#[test]
+fn dpll_tree_refutes_schur_2_5_in_nine_steps() {
+    let summary = episodes::dpll_tree::analyse(&schur::schur(5, 2));
+    assert!(!summary.satisfiable);
+    assert_eq!(summary.resolution_steps, 9);
+}
+
+/// Episode 7, Theorem 2: the reconstructed tree for three queens has the
+/// expected size, and its DPLL search counts agree with the reference solver.
+#[test]
+fn dpll_tree_queens_3_matches_reference() {
+    let cnf = puzzles::nqueens::encode_n(3);
+    let summary = episodes::dpll_tree::analyse(&cnf);
+    let mut reference_stats = Stats::default();
+    assert!(reference::solve_with_stats(&cnf, &mut reference_stats).is_none());
+    assert!(!summary.satisfiable);
+    assert_eq!(summary.resolution_steps, 18);
+    assert_eq!(summary.decisions, reference_stats.decisions);
+    assert_eq!(summary.propagations, reference_stats.propagations);
+    assert_eq!(summary.conflicts, reference_stats.conflicts);
+}
+
 fn answer<B: BranchHeuristic, R: RestartPolicy, D: ReductionPolicy>(cnf: &Cnf, opts: SolverOptions) -> SolveResult {
     let mut s = Solver::<B, R, D>::with_components(opts);
     encode::load(&mut s, cnf);

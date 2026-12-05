@@ -131,19 +131,21 @@ fn minesweeper_deductions() {
         cnf.num_vars,
         cnf.clauses.len()
     );
-    let (sat, sat_secs) = timed(|| minesweeper::deduce(&board));
+    let (deduction, sat_secs) = timed(|| minesweeper::deduce_counted(&board));
+    let sat = deduction.statuses;
     let (brute, brute_secs) = timed(|| minesweeper::deduce_brute_force(&board));
     assert_eq!(sat, brute);
     println!("\nDeductions (o = provably safe, * = provably mine, # = undecided):\n");
     episodes::code_block(&minesweeper::render(&board, &sat));
     let count = |s| sat.iter().filter(|&&x| x == s).count();
     println!(
-        "\nsafe {}, mine {}, undecided {}; oxisat: {} calls of solve_with on one solver in {sat_secs:.3} s; \
+        "\nsafe {}, mine {}, undecided {}; oxisat: {} calls of solve_with ({} UNSAT) on one solver in {sat_secs:.3} s; \
          brute force over 2^{} placements agrees ({brute_secs:.2} s)",
         count(Status::Safe),
         count(Status::Mine),
         count(Status::Unknown),
-        2 * sat.len(),
+        deduction.solve_calls,
+        deduction.unsat_calls,
         sat.len()
     );
 

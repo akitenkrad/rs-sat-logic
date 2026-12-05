@@ -4,6 +4,7 @@
 //! self-made decision heuristic of episode 9 ([`static_order`]).
 
 pub mod core;
+pub mod dpll_tree;
 pub mod knights;
 pub mod limits;
 pub mod static_order;
